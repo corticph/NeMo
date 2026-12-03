@@ -220,6 +220,52 @@ The MIG has room for one of these profiles, not all at once.
 
 7. **Baseline GPU throughput (not memory) is the production bottleneck.** Production caps `max_batch_size: 8` (Triton config). At batch=8, RTFx=89.5x on A100 (no-biasing baseline) → ~630 streams/H100 → ~1,000 on the ~40% faster H100. This matches the observed load test limit of ~1,000 sessions **without any biasing**. Biasing adds zero throughput cost at batch=8 (RTFx flat from 0 to 800 tries) — the system is throughput-bound, not memory-bound. See [Scaled Batch Throughput](#scaled-batch-throughput-10-gb-mig-30s-audio) for details.
 
+## Batch-1 Regression Test and Kernel Fix
+
+Running the benchmark with `--batch-size 1` (the production per-request path is batch-1 per stream) exposed two independent bugs, both now fixed:
+
+### 1. NeMo: illegal memory access with non-contiguous `model_ids` (fixed in fork @ `1d8e9aa78`)
+
+`ModifiedALSDBatchedTDTComputer._advance_all_fusion_models` builds per-stream model ids via
+`multi_biasing_ids.unsqueeze(1).expand(-1, beam_size)` then `[:batch_size].reshape(-1)`. For `batch_size=1` the
+reshape is satisfied as a **stride-0 non-contiguous view with a single physical element**. The Triton kernel reads
+`model_ids_ptr + batch_i` for `batch_i > 0`, past the 1-element allocation, and scores beams with garbage ids —
+causing `CUDA: an illegal memory access was encountered` (or silent mis-scoring when garbage ids land in-bounds).
+`batch_size >= 2` forces a real copy, which is why the benchmark (batch=8) never crashed while batch-1 callers did.
+
+**Fix** (in `GPUBiasingMultiModel._advance_triton`, `nemo/collections/asr/parts/context_biasing/biasing_multi_model.py`):
+
+```python
+states = states.contiguous()
+model_ids = model_ids.contiguous()
+```
+
+Verified: biased/unbiased decode through the wrapper, the eval pipeline (byte-identical metrics to the PyTorch
+path), and the batch-1 benchmark below.
+
+### 2. Benchmark: capacity loop registered zero tries for small `--max-sessions`
+
+`--session-steps` defaults to `10,50,100,200,500`. With `--max-sessions 4`, the loop broke on the first step
+(`10 > 4`) and registered **zero** tries, while the decode test still believed `num_tries=max_sessions=4`. The
+decode then passed `model_ids=[0,...]` to an **empty** multi-model, and `state=-1` indexed
+`all_start_end_arcs[-1]` out of bounds. Fixed by clamping the step list: when no step fits under `max_sessions`,
+register `max_sessions` tries.
+
+### Batch-1 verification (fix + benchmark fix, 10 GB MIG)
+
+```
+--batch-size 1 --max-sessions 4 --decode-session-counts 0,2
+```
+
+| Sessions | Decode | RTFx | Peak mem |
+|----------|--------|------|----------|
+| 0 | 116 ms | 30.3x | 2.63 GB |
+| 2 | 117 ms | 30.0x | 2.44 GB |
+
+`verify_biasing` confirms biasing changes the output (`Changed: True`). Zero crashes. Full-A100 re-run of the
+standard benchmark (batch=8, 500 sessions) with the fix shows identical memory behavior (last buffer doubling at
+~441 sessions, 4084 MB) and RTFx 153x — no regression from the fix.
+
 ## Architecture Implications
 
 - **Trie compiled once at session start** (~1.5s for 10k terms), reused for entire session

@@ -346,10 +346,11 @@ def benchmark_memory_capacity(
     total_arcs = 0
     total_states = 0
 
-    for step_sessions in step_sizes:
-        if step_sessions > max_sessions:
-            break
+    effective_steps = [s for s in step_sizes if s <= max_sessions]
+    if not effective_steps:
+        effective_steps = [max_sessions]
 
+    for step_sessions in effective_steps:
         while num_registered < step_sessions:
             if variable_trie_sizes:
                 this_term_count = rng.randint(min_terms, max_terms)
