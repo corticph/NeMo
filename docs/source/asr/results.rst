@@ -373,6 +373,53 @@ For batched offline transcription via the cache-aware streaming simulation scrip
 
 For detailed configuration parameters, see :ref:`RNN-T with Prompt Conditioning Configuration <RNNT-Prompt_model__Config>`.
 
+Decoding Throughput: Greedy vs Beam Search
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Context: Key-term biasing requires beam-search decoding (``malsd_batch`` or
+``maes_batch``) to expand and rescore hypotheses against a biasing trie. Greedy
+decoding (``greedy_batch``) cannot apply per-stream biasing because it maintains
+only a single hypothesis per sample. The benchmark below quantifies the
+throughput cost of switching from greedy to beam search so that practitioners
+can choose a beam width that balances biasing effectiveness against RTFx.
+
+**Setup:**
+
+- **Model:** ``nvidia/parakeet-tdt-0.6b-v2`` (Parakeet TDT 0.6B)
+- **Dataset:** LibriSpeech clean validation (200 samples, 1282.1s of audio)
+- **Hardware:** A100 MIG 1g.10gb (10.2 GB), bf16 compute, batch size 8
+- **Warmup:** 1 run; **Timed runs:** 3 (mean ± std)
+- **Metric:** RTFx = total_audio_duration / decode_time (higher = faster)
+- **Script:** ``scripts/speech_recognition/benchmark_decoding_throughput.py``
+- **Full report:** ``scripts/benchmark_decoding_throughput_results.md``
+
+**Key findings:**
+
+- Greedy decoding achieves ~285x RTFx on the MIG partition.
+- Beam=1 adds only 5% overhead (beam infrastructure fixed cost).
+- Beam scaling is smooth and roughly linear (~6-7% per doubling).
+- Beam=8 is 23% slower than greedy but still runs at 220x RTFx — well above real-time.
+- **Recommendation:** beam=4 is a practical default for key-term biasing — it retains 84% of greedy throughput (238x RTFx) while providing enough hypothesis diversity for effective biasing.
+
+.. csv-table::
+   :file: data/benchmark_decoding_throughput.csv
+   :align: left
+   :widths: 18,14,7,11,7,10,10,7,6,8
+   :header-rows: 1
+
+Reproduction:
+
+.. code-block:: bash
+
+    CUDA_VISIBLE_DEVICES=<MIG-UUID> \
+    python scripts/speech_recognition/benchmark_decoding_throughput.py \
+        --pretrained-name nvidia/parakeet-tdt-0.6b-v2 \
+        --dataset-manifest <manifest.json> \
+        --beam-widths 1,2,4,8 \
+        --batch-size 8 \
+        --compute-dtype bfloat16 \
+        --output-json results.json
+
 Code-Switching
 ^^^^^^^^^^^^^^
 
