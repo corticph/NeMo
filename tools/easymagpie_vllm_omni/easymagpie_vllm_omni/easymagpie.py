@@ -1,4 +1,5 @@
-# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,40 +15,53 @@
 """Inference-only EasyMagpieTTS model for vLLM-Omni.
 
 The Nemotron-H backbone consumes additive text, phoneme, and previous-audio
-embeddings. A local transformer predicts the stacked audio codebooks for each
-frame. Request metadata supplies the target text, speaker id or embedding,
-optional context text and task mode, and audio sampling parameters.
+embeddings. An architecture-selected acoustic predictor emits the stacked audio
+codebooks for each frame. Request metadata supplies target text, optional context text and task
+mode, audio sampling parameters, and either precomputed or raw reference audio
+conditioning.
 
 ``prompt_token_ids`` must have the same length as the assembled speaker
-conditioning plus any causal target-text rows moved into prefill. Streaming
-text requests provide one or more ``text_token`` ids per decode chunk and
-terminate the stream with ``text_eos_id``.
+conditioning plus any causal target-text rows moved into prefill. Raw reference
+and multiturn user waveforms use ``audio_input_token_id`` placeholders plus
+matching ``multi_modal_data["audio"]`` items. Streaming text requests provide
+one or more ``text_token`` ids per decode chunk and terminate the stream with ``text_eos_id``.
 """
 from __future__ import annotations
 
 import bisect
+import os
 from collections.abc import Callable, Iterable
 from typing import Any, Optional
 
 import torch
-from easymagpie_vllm_omni.backbone_patches import (
-    patch_mamba_streaming_decode,
-    patch_moe_routed_scale,
-    patch_shared_expert_activation,
+from easymagpie_vllm_omni.acoustic_predictor import create_acoustic_predictor
+from easymagpie_vllm_omni.backbone_patches import patch_moe_routed_scale, patch_shared_expert_activation
+from easymagpie_vllm_omni.codec.encoder import EasyMagpieCodecEncoder
+from easymagpie_vllm_omni.codec.encoder_config import EasyMagpieCodecEncoderConfig
+from easymagpie_vllm_omni.config import NO_AUDIO_FRAME, EasyMagpieOmniArch
+from easymagpie_vllm_omni.multimodal import (
+    EasyMagpieDummyInputsBuilder,
+    EasyMagpieMultiModalProcessor,
+    EasyMagpieProcessingInfo,
 )
-from easymagpie_vllm_omni.config import EasyMagpieOmniArch
-from easymagpie_vllm_omni.local_transformer import EasyMagpieCodePredictor
 from easymagpie_vllm_omni.tokenizer import EasyMagpieTextTokenizer
 from torch import nn
 from vllm.compilation.backends import set_model_tag
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.forward_context import BatchDescriptor, get_forward_context
 from vllm.logger import init_logger
-from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid, SupportsMambaPrefixCaching
+from vllm.model_executor.models.interfaces import (
+    HasInnerState,
+    IsHybrid,
+    SupportsMambaPrefixCaching,
+    SupportsMultiModal,
+)
 from vllm.model_executor.models.nemotron_h import NemotronHForCausalLM, NemotronHModel
-from vllm.model_executor.models.utils import maybe_prefix
+from vllm.model_executor.models.utils import AutoWeightsLoader, _merge_multimodal_embeddings, maybe_prefix
+from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 from vllm_omni.model_executor.models.output_templates import OmniOutput
+from vllm_omni.utils.device_copy import index_to_device
 
 logger = init_logger(__name__)
 
@@ -56,6 +70,10 @@ logger = init_logger(__name__)
 # driven by the per-token buffers), and ``compute_logits`` returns
 # argmax-at-0 dummy logits, so this only needs to be a valid id.
 _DUMMY_TOKEN_ID = 0
+_AUDIO_OUTPUT_USER = 0
+_AUDIO_OUTPUT_REFERENCE = 1
+_PHONEME_FEEDBACK = 2
+_PREFILL_AUDIO_ROW = -1
 
 
 def _merge_streaming_text_chunk(
@@ -88,19 +106,30 @@ def _merge_streaming_text_chunk(
     return text_tokens + chunk[overlap:], True
 
 
+def _flatten_preprocess_info(info: dict[str, Any]) -> dict[str, Any]:
+    nested = info.get("additional_information")
+    if not isinstance(nested, dict):
+        return info
+    return {**nested, **{key: value for key, value in info.items() if key != "additional_information"}}
+
+
 # Context text used when the request omits ``context_text``
 _DEFAULT_CONTEXT_TEXT = "[EN]"
 
 
-# This class is not wrapped in ``@support_torch_compile``: the Nemotron-H
-# backbone and :class:`EasyMagpieCodePredictor` each manage their own
-# ``torch.compile`` / CUDA-graph capture internally, so the outer ``forward``
-# runs eagerly and dispatches into the two self-compiled subgraphs.
+# This class stays eager while vLLM compiles/captures its architecture-specific
+# backbone and acoustic-predictor submodules.
+@MULTIMODAL_REGISTRY.register_processor(
+    EasyMagpieMultiModalProcessor,
+    info=EasyMagpieProcessingInfo,
+    dummy_inputs=EasyMagpieDummyInputsBuilder,
+)
 class EasyMagpieTTSForConditionalGeneration(
     nn.Module,
     HasInnerState,
     IsHybrid,
     SupportsMambaPrefixCaching,
+    SupportsMultiModal,
 ):
     """EasyMagpie LM stage for vLLM-Omni.
 
@@ -119,6 +148,8 @@ class EasyMagpieTTSForConditionalGeneration(
     # Omni runner hooks.
     has_preprocess: bool = True
     has_postprocess: bool = True
+    # Keep token-id views available to the custom Omni preprocess hook.
+    requires_raw_input_tokens: bool = True
     have_multimodal_outputs: bool = True
 
     # Stage 1 (Code2Wav) consumes only the sampled codes (multimodal outputs),
@@ -126,12 +157,12 @@ class EasyMagpieTTSForConditionalGeneration(
     # inter-stage pooler payload so the runner skips the per-step D2H copy +
     # transport of hidden states (the default is True and would pass them).
     omni_pooler_payload_include_hidden: bool = False
+    use_async_omni_output: bool = True
+    eager_omni_postprocess_before_async_output: bool = True
 
-    # Keep small per-step tensors GPU-resident across steps (no D2H/H2D).
-    gpu_resident_buffer_keys: set[str] = {
-        "last_audio_codes",
-        "last_phoneme_token",
-        "last_hidden",
+    gpu_resident_buffer_keys: set[tuple[str, str]] = {
+        ("gpu_state", "last_audio_codes"),
+        ("gpu_state", "last_phoneme_token"),
     }
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
@@ -157,8 +188,7 @@ class EasyMagpieTTSForConditionalGeneration(
         #   per-step deltas) instead of re-accumulating and re-sending the whole
         #   cumulative code tensor on every step.
         # * otherwise (two-stage EasyMagpie LM; ``engine_output_type="latent"``): emit
-        #   the inter-stage keys (``audio_codes`` + nested ``codes.audio``) that
-        #   the Code2Wav connector / async-chunk streamer consume.
+        #   the ``codes.audio`` payload consumed by the decoder connector.
         engine_output_type = getattr(vllm_config.model_config, "engine_output_type", None)
         self._single_stage_audio = str(engine_output_type or "").lower() == "audio"
 
@@ -167,28 +197,26 @@ class EasyMagpieTTSForConditionalGeneration(
             vllm_config=vllm_config,
             prefix=maybe_prefix(prefix, "backbone"),
         )
-        # vLLM 0.24's NemotronHMLP hard-codes ReLU² in shared_experts,
-        # ignoring the checkpoint's mlp_hidden_act. Restore the configured
-        # activation (no-op when the backbone has no MoE layers).
         patch_shared_expert_activation(self.backbone)
-        # vLLM's FusedMoE defers routed_scaling_factor to the decoder layer in
-        # FP16, but NemotronH's decoder layer never compensates, so the MoE
-        # output is under-scaled by routed_scaling_factor. Restore it (no-op in
-        # fp32/bf16 and when there are no MoE layers).
         patch_moe_routed_scale(self.backbone)
-        # The streaming-input path keeps extending the prompt, so vLLM's Mamba2
-        # metadata builder would classify every single-token decode step as a
-        # prefill — breaking the FULL decode cudagraph (stale
-        # state_indices_tensor_d). Force single-token extends to classify as
-        # decodes so FULL/FULL_DECODE_ONLY cudagraphs read the right Mamba slot.
-        patch_mamba_streaming_decode()
 
-        # ── Local transformer (its own compile group / CUDA graph) ──────
-        with set_model_tag("local_transformer"):
-            self.code_predictor = EasyMagpieCodePredictor(
+        # ── Architecture-selected acoustic predictor ───────────────────
+        with set_model_tag(arch.acoustic_predictor_type):
+            self.code_predictor = create_acoustic_predictor(
                 vllm_config=vllm_config,
                 prefix=maybe_prefix(prefix, "code_predictor"),
             )
+
+        # Conversion optionally packages the codec and reference-speaker encoders
+        # as one raw-audio tower. Multi-turn capability is checked separately.
+        self.codec_encoder: EasyMagpieCodecEncoder | None = None
+        if arch.codec_encoder_bundled:
+            arch.ensure_reference_audio_available()
+            self._validate_audio_encoder_artifacts()
+            encoder_config_path = os.path.join(self.model_path, "codec_encoder.json")
+            encoder_config = EasyMagpieCodecEncoderConfig.from_json_file(encoder_config_path)
+            with self._mark_tower_model(vllm_config, "audio"):
+                self.codec_encoder = EasyMagpieCodecEncoder(encoder_config).float()
 
         # ── Text + phoneme embedding heads ──────────────────────────────
         # Precomputed per-subword text embedding (one row per subword id), baked
@@ -248,12 +276,18 @@ class EasyMagpieTTSForConditionalGeneration(
         self._dec_text_tokens = torch.zeros(max_num_tokens, dtype=torch.long)
         self._dec_text_mask = torch.zeros(max_num_tokens, dtype=torch.long)
         self._dec_audio_codes = torch.zeros(max_num_tokens, self.num_codebooks, dtype=torch.long)
+        # 1 feeds back audio, 0 is decode warm-up, -1 is a prefill row.
         self._dec_audio_valid = torch.zeros(max_num_tokens, dtype=torch.long)
         if self.has_phoneme:
-            self._dec_phoneme_tokens = torch.zeros(max_num_tokens, arch.phoneme_stacking_factor, dtype=torch.long)
+            # Keep the sticky EOS flag in the final column of the phoneme snapshot.
+            self._dec_phoneme_state = torch.zeros(max_num_tokens, arch.phoneme_stacking_factor + 1, dtype=torch.long)
             self._dec_phoneme_valid = torch.zeros(max_num_tokens, dtype=torch.long)
 
-        self._out_codes = torch.zeros(max_num_tokens, self.num_codebooks, dtype=torch.long)
+        self._out_codes = torch.full(
+            (max_num_tokens, self.num_codebooks),
+            NO_AUDIO_FRAME,
+            dtype=torch.long,
+        )
 
         # ── Audio-EOS → engine stop ─────────────────────────────────────
         # The model signals end-of-speech inside the audio codebooks.
@@ -280,7 +314,7 @@ class EasyMagpieTTSForConditionalGeneration(
         # every request, so the cache subsumes a separate speaker-embedding table
         # — the speaker ``.pt`` is read from disk only on the (first) cache miss
         # for that combo (see :meth:`_load_known_speaker_embedding`), then never
-        # again. Custom raw-tensor voices are one-off and skip the cache.
+        # again. Raw-reference embeddings are owned by vLLM's multimodal cache.
         self._prefill_cache: dict[tuple, torch.Tensor] = {}
 
     # ------------------------------------------------------------------
@@ -302,8 +336,150 @@ class EasyMagpieTTSForConditionalGeneration(
         """Compatibility shim — unused at runtime (everything goes via inputs_embeds)."""
         return self.text_embedding(input_ids)
 
-    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self.get_input_embeddings(input_ids)
+    def embed_input_ids(
+        self,
+        input_ids: torch.Tensor,
+        multimodal_embeddings: Any = None,
+        *,
+        is_multimodal: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        embeddings = self.get_input_embeddings(input_ids)
+        if multimodal_embeddings is None or len(multimodal_embeddings) == 0:
+            return embeddings
+        if is_multimodal is None:
+            raise ValueError("is_multimodal is required when multimodal embeddings are present")
+        return _merge_multimodal_embeddings(
+            inputs_embeds=embeddings,
+            multimodal_embeddings=multimodal_embeddings,
+            is_multimodal=is_multimodal,
+        )
+
+    def embed_multimodal(self, **kwargs: object) -> list[torch.Tensor]:
+        """Encode batched speaker references and user turns through one codec tower."""
+
+        audio_values = kwargs.get("audio_values")
+        audio_lens = kwargs.get("audio_lens")
+        if audio_values is None or not isinstance(audio_lens, torch.Tensor):
+            return []
+
+        lengths = audio_lens.reshape(-1).long()
+        if lengths.numel() == 0:
+            return []
+        if torch.any(lengths <= 0):
+            raise ValueError("audio_lens entries must be positive")
+
+        tensor_batch: Optional[torch.Tensor] = None
+        waveform_items: Optional[list[torch.Tensor]] = None
+        if isinstance(audio_values, torch.Tensor):
+            if audio_values.ndim == 1:
+                tensor_batch = audio_values.unsqueeze(0)
+            elif audio_values.ndim == 2:
+                tensor_batch = audio_values
+            else:
+                raise ValueError(f"audio_values must be [T], [B, T], or a list of [T], got {audio_values.shape}")
+            if tensor_batch.shape[0] != lengths.numel():
+                raise ValueError(f"Got {tensor_batch.shape[0]} waveforms but {lengths.numel()} audio lengths")
+            if torch.any(lengths > tensor_batch.shape[1]):
+                raise ValueError("audio_lens contains a length larger than the corresponding waveform")
+            audio_device = tensor_batch.device
+        elif isinstance(audio_values, list):
+            if len(audio_values) != lengths.numel():
+                raise ValueError(f"Got {len(audio_values)} waveforms but {lengths.numel()} audio lengths")
+            if not all(isinstance(value, torch.Tensor) and value.ndim == 1 for value in audio_values):
+                raise TypeError("audio_values must be a tensor or list of 1-D tensors")
+            waveform_items = audio_values
+            audio_device = waveform_items[0].device
+            for waveform, item_len in zip(audio_values, lengths.tolist(), strict=True):
+                if item_len > waveform.numel():
+                    raise ValueError("audio_lens contains a length larger than the corresponding waveform")
+                if waveform.device != audio_device:
+                    raise ValueError("All audio_values tensors must be on the same device")
+        else:
+            raise TypeError("audio_values must be a tensor or list of tensors")
+
+        lengths = lengths.to(audio_device)
+
+        raw_output_kinds = kwargs.get("audio_output_kinds")
+        if raw_output_kinds is None:
+            output_kinds = torch.full_like(lengths, _AUDIO_OUTPUT_REFERENCE)
+        elif isinstance(raw_output_kinds, torch.Tensor):
+            output_kinds = raw_output_kinds.reshape(-1).to(device=lengths.device, dtype=torch.long)
+        elif isinstance(raw_output_kinds, list):
+            output_kinds = torch.tensor(
+                [int(value.item()) if isinstance(value, torch.Tensor) else int(value) for value in raw_output_kinds],
+                device=lengths.device,
+            )
+        else:
+            raise TypeError("audio_output_kinds must be a tensor or list")
+        if output_kinds.numel() != lengths.numel():
+            raise ValueError(f"Got {output_kinds.numel()} audio outputs but {lengths.numel()} audio lengths")
+        if torch.any((output_kinds != _AUDIO_OUTPUT_USER) & (output_kinds != _AUDIO_OUTPUT_REFERENCE)):
+            raise ValueError("audio_output_kinds contains an unsupported internal value")
+        if torch.any(output_kinds == _AUDIO_OUTPUT_REFERENCE):
+            self.arch.ensure_reference_audio_available()
+        if torch.any(output_kinds == _AUDIO_OUTPUT_USER):
+            self.arch.require_user_audio_prefill()
+        if self.codec_encoder is None:
+            raise RuntimeError("The converted EasyMagpie artifact does not contain the configured audio encoders")
+
+        min_samples = self.speech_delay * self.arch.codec_samples_per_row
+        short_user_items = (output_kinds == _AUDIO_OUTPUT_USER) & (lengths < min_samples)
+        batch_lengths = torch.where(short_user_items, torch.full_like(lengths, min_samples), lengths)
+        target_samples = int(batch_lengths.max().item())
+        has_short_user = bool(torch.any(short_user_items).item())
+        if tensor_batch is not None and not has_short_user:
+            # vLLM stacks only equal-shaped items. Cropping to the longest valid
+            # item is a view; the codec tower masks every shorter item's tail.
+            audio_batch = tensor_batch[:, :target_samples].float()
+        else:
+            # Variable-shaped vLLM items, and short user turns that need left
+            # warmup padding, are materialized exactly once.
+            audio_batch = torch.zeros(
+                (lengths.numel(), target_samples),
+                device=audio_device,
+                dtype=torch.float32,
+            )
+            length_values = lengths.tolist()
+            short_user_flags = short_user_items.tolist()
+            for item_index, (original_len, is_short_user) in enumerate(zip(length_values, short_user_flags)):
+                if tensor_batch is not None:
+                    source = tensor_batch[item_index]
+                else:
+                    assert waveform_items is not None
+                    source = waveform_items[item_index]
+                start = int(batch_lengths[item_index].item()) - original_len if is_short_user else 0
+                audio_batch[item_index, start : start + original_len].copy_(source[:original_len])
+
+        encoded = self.codec_encoder(
+            audio_batch,
+            batch_lengths,
+            audio_frame_embedder=self.code_predictor.embed_audio_frame,
+        )
+        profile_codes = torch.full(
+            (1, self.num_codebooks),
+            self.arch.audio_user_speaking_id,
+            device=encoded.acoustic_codes.device,
+            dtype=torch.long,
+        )
+        profile_embedding = self.code_predictor.embed_audio_frame(profile_codes)
+
+        if encoded.reference_speaker_embeddings is None or encoded.reference_speaker_embedding_lens is None:
+            raise RuntimeError("Codec tower did not return reference-speaker embeddings for every audio item")
+        outputs: list[torch.Tensor] = []
+        for item_index, output_kind in enumerate(output_kinds.tolist()):
+            if output_kind == _AUDIO_OUTPUT_REFERENCE:
+                num_rows = int(encoded.reference_speaker_embedding_lens[item_index].item())
+                output = encoded.reference_speaker_embeddings[item_index, :num_rows].to(
+                    self._combined_embeddings.dtype
+                )
+            else:
+                num_frames = int(encoded.acoustic_lens[item_index].item())
+                item_codes = encoded.acoustic_codes[item_index, :, :num_frames].T.long()
+                user_embedding = self.code_predictor.embed_audio_frame(item_codes)
+                user_embedding = torch.cat((torch.zeros_like(user_embedding[:1]), user_embedding), dim=0)
+                output = (user_embedding + profile_embedding).to(self._combined_embeddings.dtype)
+            outputs.append(output)
+        return outputs
 
     def _embed_phoneme(self, phoneme_tokens: torch.Tensor) -> torch.Tensor:
         """Average the per-stack phoneme embeddings (``[num_tokens, S] -> [num_tokens, dim]``)."""
@@ -313,7 +489,7 @@ class EasyMagpieTTSForConditionalGeneration(
         return acc / len(self.phoneme_embeddings)
 
     # ------------------------------------------------------------------
-    # Decode-token dispatch (which positions need the local transformer)
+    # Query dispatch (v1 compute selection and v2 prediction masking)
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -348,20 +524,19 @@ class EasyMagpieTTSForConditionalGeneration(
         for m in metas:
             if hasattr(m, "num_prefills") and hasattr(m, "num_decodes"):
                 if int(getattr(m, "num_prefills", 0)) == 0:
-                    return 1, None  # decode-only -> caller runs the LT everywhere
+                    return 1, None  # decode-only -> every row is a decode row
                 break
         return None, None
 
     def _get_query_dispatch(self):
         """Return decode rows and the final row of each prefill query.
 
-        * ``(None, 0, None)`` → run the local transformer on every token (a warm-up
-          run with no ``attn_metadata``, or a decode-only batch where
-          ``max_query_len == 1``), so the captured CUDA graph covers every
-          ``cudagraph_capture_sizes`` value.
-        * ``(indices, num_requests, prefill_last_indices)`` → run the local
-          transformer only on listed decode rows, and the phoneme projection on
-          each final prefill row. ``indices`` is CUDA-graph padded;
+        * ``(None, 0, None)`` means every row follows the decode-shaped path (a
+          warm-up run with no metadata, or a decode-only batch).
+        * ``(indices, num_requests, prefill_last_indices)`` identifies decode
+          rows and each final prefill row. v1 runs its local transformer only on
+          ``indices``; v2 still advances all rows and uses ``indices`` only as
+          its sampling mask. ``indices`` is CUDA-graph padded and
           ``num_requests`` is its unpadded count.
         """
         ctx = get_forward_context()
@@ -371,7 +546,7 @@ class EasyMagpieTTSForConditionalGeneration(
 
         max_query_len, start_loc = self._select_query_layout(attn_metadata)
 
-        # Decode-only batch (or layout unavailable) -> run the LT on every token.
+        # Decode-only batch (or layout unavailable) -> all rows use the decode-shaped path.
         if max_query_len is None or max_query_len == 1 or start_loc is None:
             return None, 0, None
 
@@ -411,7 +586,7 @@ class EasyMagpieTTSForConditionalGeneration(
         :meth:`preprocess` (zeros at decode positions). For decode positions we
         assemble ``text_emb + phoneme_emb + audio_emb`` in-place from the
         per-token buffers, run the backbone, then sample the codebooks with the
-        local transformer (skipping prefill positions).
+        architecture-selected acoustic predictor.
         """
         num_tokens = input_ids.shape[0]
         combined = self._combined_embeddings[:num_tokens]
@@ -430,7 +605,7 @@ class EasyMagpieTTSForConditionalGeneration(
         if decode_idx is not None:
             # Acoustic prediction is skipped on prefill rows. Clear their shared
             # scratch slots so a prior request cannot leak a fake codec frame.
-            self._out_codes[:num_tokens].zero_()
+            self._out_codes[:num_tokens].fill_(NO_AUDIO_FRAME)
         if decode_idx is None:
             # Warm-up or decode-only batches exercise the full decode path.
             self._assemble_decode_embeddings(combined, slice(0, num_tokens))
@@ -445,8 +620,36 @@ class EasyMagpieTTSForConditionalGeneration(
             inputs_embeds=combined,
         )
 
-        # Sample codes (local transformer) only where needed.
-        if decode_idx is None:
+        # v1's stateless local transformer only runs on decode rows. The v2
+        # predictor owns global attention caches, so every backbone row must pass
+        # through every predictor block; non-audio rows advance with MASK tokens.
+        if getattr(self.code_predictor, "requires_all_tokens", False):
+            if decode_idx is not None and num_req == 0:
+                # Pure prefill: advance all global predictor caches without
+                # projecting/sampling logits that no request will consume.
+                self.code_predictor.advance(hidden_states, positions=positions)
+                codes = None
+            else:
+                predict = torch.zeros(num_tokens, dtype=torch.bool, device=hidden_states.device)
+                if decode_idx is None:
+                    predict.copy_(self._dec_audio_valid[:num_tokens] == 1)
+                else:
+                    valid = decode_idx[:num_req]
+                    predict[valid] = self._dec_audio_valid[valid] == 1
+                codes = self.code_predictor.generate_codes(hidden_states, positions=positions, predict=predict)
+            if decode_idx is None:
+                assert codes is not None
+                self._out_codes[:num_tokens].copy_(codes)
+                self._flag_audio_eos(codes, slice(0, num_tokens))
+                if self.has_phoneme:
+                    self._predict_phonemes(hidden_states, slice(0, num_tokens))
+            elif num_req > 0:
+                valid = decode_idx[:num_req]
+                self._out_codes[valid] = codes[valid]
+                self._flag_audio_eos(codes[valid], valid)
+                if self.has_phoneme:
+                    self._predict_phonemes(hidden_states, valid)
+        elif decode_idx is None:
             codes = self.code_predictor.generate_codes(hidden_states)
             self._out_codes[:num_tokens].copy_(codes)
             self._flag_audio_eos(codes, slice(0, num_tokens))
@@ -463,6 +666,11 @@ class EasyMagpieTTSForConditionalGeneration(
             self._flag_audio_eos(codes[:num_req], valid)
             if self.has_phoneme:
                 self._predict_phonemes(hidden_states, valid)
+
+        # The query shape may route a singleton prefill through the decode path.
+        # Mark its output without suppressing the connector's decode warm-up rows.
+        is_prefill = self._dec_audio_valid[:num_tokens] == _PREFILL_AUDIO_ROW
+        self._out_codes[:num_tokens].masked_fill_(is_prefill.unsqueeze(-1), NO_AUDIO_FRAME)
 
         # The final prefetched text position predicts the phoneme consumed by the
         # first decode step. It does not need an acoustic-code prediction.
@@ -494,7 +702,7 @@ class EasyMagpieTTSForConditionalGeneration(
         # Audio: previous-frame codes (gated by validity).
         audio_codes = self._dec_audio_codes[idx]
         audio_emb = self.code_predictor.embed_audio_frame(audio_codes)
-        audio_emb = audio_emb * self._dec_audio_valid[idx].unsqueeze(-1).to(audio_emb.dtype)
+        audio_emb = audio_emb * (self._dec_audio_valid[idx] == 1).unsqueeze(-1).to(audio_emb.dtype)
         combined[idx] += audio_emb
 
         # Text: current subword token (gated by validity).
@@ -504,9 +712,14 @@ class EasyMagpieTTSForConditionalGeneration(
 
         # Phoneme: previous predicted phoneme (gated by validity).
         if self.has_phoneme:
-            phon_emb = self._embed_phoneme(self._dec_phoneme_tokens[idx])
-            phon_emb = phon_emb * self._dec_phoneme_valid[idx].unsqueeze(-1).to(phon_emb.dtype)
-            combined[idx] += phon_emb
+            state = self._dec_phoneme_state[idx]
+            tokens, ended = state[:, :-1], state[:, -1]
+            valid = self._dec_phoneme_valid[idx]
+            phon_emb = self._embed_phoneme(tokens)
+            combined[idx] += phon_emb * ((valid > 0) & (ended == 0)).unsqueeze(-1).to(phon_emb.dtype)
+            # The EOS prediction is fed once, then the bit stays set across future steps.
+            fed_eos = (valid == _PHONEME_FEEDBACK) & (tokens == self.phoneme_eos_id).any(dim=1)
+            self._dec_phoneme_state[idx, -1] = ended | fed_eos
 
     @torch.no_grad()
     def _predict_phonemes(self, hidden_states: torch.Tensor, idx) -> None:
@@ -536,8 +749,7 @@ class EasyMagpieTTSForConditionalGeneration(
             replace = underconfident & (~eos_step)
             preds = torch.where(replace, torch.full_like(preds, self.phoneme_unk_id), preds)
 
-        self._dec_phoneme_tokens[idx] = preds
-        self._dec_phoneme_valid[idx] = 1
+        self._dec_phoneme_state[idx, :-1] = preds
 
     # ------------------------------------------------------------------
     # compute_logits — dummy (real output is the codes tensor)
@@ -568,24 +780,16 @@ class EasyMagpieTTSForConditionalGeneration(
     # multimodal output plumbing
     # ------------------------------------------------------------------
 
-    def make_omni_output(self, model_outputs, **_: Any) -> OmniOutput:
-        """Surface the sampled codes (``BT x num_codebooks``).
-
-        The codes are exposed under **two** keys so the same model serves both
-        deployment shapes:
-
-        * ``audio_codes`` — the flat single-stage key read by :meth:`postprocess`.
-        * ``codes.audio`` — the nested :class:`~vllm_omni.data_entry_keys.OmniPayload`
-          layout consumed by the in-engine two-stage pipeline (Code2Wav). The
-          AR runner's ``flatten_payload`` turns this into the ``codes.audio``
-          dotted key, which CONCATenates across decode steps into the full
-          acoustic sequence for the Stage-1 producer / async-chunk streamer
-          (see :mod:`easymagpie_vllm_omni.stage_processors`).
-        """
+    def make_omni_output(
+        self, model_outputs, *, request_token_spans: list[tuple[int, int]] | None = None, **_: Any
+    ) -> OmniOutput:
+        """Deliver sampled codes to the decoder or single-stage client."""
         if isinstance(model_outputs, OmniOutput):
             return model_outputs
         hidden = model_outputs
-        num_tokens = int(hidden.shape[0])
+        # Omni slices async payloads by scheduled length when their hidden
+        # states are omitted. Exclude CUDA graph padding from the code tensor.
+        num_tokens = request_token_spans[-1][1] if request_token_spans else hidden.shape[0]
         audio_codes = self._out_codes[:num_tokens].clone()
         if self._single_stage_audio:
             # Drainable client key (see ``self._single_stage_audio`` in __init__):
@@ -598,7 +802,7 @@ class EasyMagpieTTSForConditionalGeneration(
             )
         return OmniOutput(
             text_hidden_states=hidden,
-            multimodal_outputs={"audio_codes": audio_codes, "codes": {"audio": audio_codes}},
+            multimodal_outputs={"codes": {"audio": audio_codes}},
         )
 
     # ------------------------------------------------------------------
@@ -616,7 +820,7 @@ class EasyMagpieTTSForConditionalGeneration(
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
         """Build per-request ``(input_ids, inputs_embeds)`` for this step.
 
-        Prefill (``span_len > 1``): assemble the full context embedding
+        Prefill (as marked by vLLM-Omni): assemble the full context embedding
         (``[task_embedding | speaker_embedding | context_text_embedded]`` from
         the per-request inputs; see :meth:`_build_prefill_embeds`), slice this
         chunk out of it, and return it;
@@ -625,12 +829,7 @@ class EasyMagpieTTSForConditionalGeneration(
         model buffers at ``start`` and return a zero embedding that
         :meth:`forward` accumulates into.
         """
-        nested = info_dict.get("additional_information")
-        if isinstance(nested, dict):
-            merged = {k: v for k, v in info_dict.items() if k != "additional_information"}
-            for k, v in nested.items():
-                merged.setdefault(k, v)
-            info_dict = merged
+        info_dict = _flatten_preprocess_info(info_dict)
 
         device = input_ids.device
         span_len = int(input_ids.shape[0])
@@ -638,11 +837,45 @@ class EasyMagpieTTSForConditionalGeneration(
             base = input_embeds if input_embeds is not None else self.embed_input_ids(input_ids)
             return input_ids, base, {}
 
-        if span_len > 1:
-            return self._preprocess_prefill(input_ids, span_len, device, info_dict)
-
         start = self._batch_slot_offset(input_ids, start)
-        return self._preprocess_decode(input_ids, start, device, info_dict)
+        # Omni includes the resumed text placeholder in the prompt length.
+        # This row consumes text and advances acoustic decode after the speaker prefix.
+        context_len = info_dict.get("text_stream_context_len")
+        resumed_text = (
+            span_len == 1
+            and context_len is not None
+            and int(info_dict["_omni_num_computed_tokens"]) >= context_len
+            and "text_token" in info_dict
+        )
+        if info_dict["_omni_is_prefill"] and not resumed_text:
+            # A one-token prefill shares the decode query shape. Mark it without
+            # feeding back stale text, audio, or phoneme state for this slot.
+            stop = start + span_len
+            self._dec_text_mask[start:stop].zero_()
+            self._dec_audio_valid[start:stop].fill_(_PREFILL_AUDIO_ROW)
+            result = self._preprocess_prefill(input_ids, input_embeds, span_len, device, info_dict)
+            if self.has_phoneme:
+                self._dec_phoneme_valid[start:stop].zero_()
+                ended = self._dec_phoneme_state[start:stop, -1]
+                last_phon = info_dict.get("gpu_state", {}).get("last_phoneme_token")
+                if result[2].get("user_audio_prefilled") or last_phon is None:
+                    ended.zero_()
+                else:
+                    ended.copy_(last_phon[0, -1], non_blocking=True)
+            return result
+
+        embeds, (update,) = self._preprocess_decode_rows(input_ids, start, [info_dict])
+        return input_ids, embeds, update
+
+    def preprocess_decode_batch(
+        self, *, input_ids: torch.Tensor, req_infos: list[dict[str, Any]]
+    ) -> tuple[torch.Tensor, torch.Tensor, list[dict[str, Any]]]:
+        """Prepare a contiguous group of one-token decode rows from Omni."""
+        start = self._batch_slot_offset(input_ids, 0)
+        embeds, updates = self._preprocess_decode_rows(
+            input_ids, start, [_flatten_preprocess_info(i) for i in req_infos]
+        )
+        return input_ids, embeds, updates
 
     @staticmethod
     def _batch_slot_offset(input_ids_view: torch.Tensor, fallback: int) -> int:
@@ -656,72 +889,324 @@ class EasyMagpieTTSForConditionalGeneration(
     def _preprocess_prefill(
         self,
         input_ids: torch.Tensor,
+        input_embeds: Optional[torch.Tensor],
         span_len: int,
         device: torch.device,
         info_dict: dict[str, Any],
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
-        # Forward the audio (local-transformer) sampling params from the request.
-        # vLLM's ``SamplingParams.temperature`` drives only the dummy backbone
-        # token sampler, so the real audio temperature/top-k are passed via
-        # ``additional_information`` and applied to the code predictor here (once,
-        # at prefill — they are scalars that persist across decode steps).
-        self._maybe_set_lt_sampling_params(info_dict)
+        self._maybe_set_code_sampling_params(info_dict)
+        # Absolute position within this request's retained Stage-0 state.
+        offset = int(info_dict["_omni_num_computed_tokens"])
+        text_tokens = list(info_dict.get("text_tokens") or [])
+        text_tokens_changed = False
+        text = info_dict.get("text")
+        incoming = info_dict.get("text_token") or []
+        if text is not None:
+            # Replace the previous turn's target buffer without resetting the
+            # backbone/Mamba state.
+            text_tokens = self._encode_text_stream(text)
+            text_tokens_changed = True
+        elif incoming:
+            text_token_start = info_dict.get("text_token_start")
+            base_tokens = [] if int(text_token_start or 0) == 0 else text_tokens
+            text_tokens, text_tokens_changed = _merge_streaming_text_chunk(base_tokens, incoming, text_token_start)
 
-        prefill_embeds = self._build_prefill_embeds(device, info_dict)
-
-        offset = int(info_dict.get("prefill_offset", 0) or 0)
-        total = int(prefill_embeds.shape[0])
-        take = prefill_embeds[offset : offset + span_len]
-        # The prefill chunk must lie fully within the assembled context. Padding
-        # short chunks with zeros / a repeated last row is invalid: the backbone
-        # was never trained on padded context frames, so silently doing so would
-        # corrupt conditioning rather than fail loudly. This holds iff the caller
-        # sized ``prompt_token_ids`` to the complete assembled prefill.
-        assert int(take.shape[0]) == span_len, (
-            f"EasyMagpieTTS prefill chunk [{offset}:{offset + span_len}] is not fully covered by the "
-            f"assembled context embedding (length {total}). The caller must pass "
-            f"prompt_token_ids of length [task?] + speaker_embedding.shape[0] + "
-            f"len(tokenize(context_text)) + text_prefill_num; "
-            f"zero-padding the backbone context is invalid (the model was not trained on it)."
+        prompt_len = int(info_dict["_omni_prompt_len"])
+        reference_prefilled = bool(info_dict.get("speaker_reference_prefilled", False))
+        reference_prompt_len = int(info_dict.get("reference_prefill_prompt_len", 0) or 0)
+        continuing_reference_prefill = (
+            reference_prefilled and reference_prompt_len > 0 and offset < reference_prompt_len
         )
+        uses_raw_reference = not info_dict.get("speaker_id") and (
+            not reference_prefilled or continuing_reference_prefill
+        )
+        reference_rows = 0
 
-        info_update = {
-            "prefill_offset": offset + span_len,
-            "decode_offset": int(info_dict.get("text_prefill_num", 0) or 0),
-        }
-        # Tokenize the caller's ``text`` in-model and stash the subword ids in the
-        # per-request info dict (alongside the offsets) so each decode step
-        # consumes one id from it without the caller ever running the tokenizer
-        # (see :meth:`_preprocess_decode`). When the caller passes ``text`` whole
-        # at prefill we bake the ``text_tokens`` list here; an already-present
-        # ``text_tokens`` list is left untouched. When *neither* ``text`` nor
-        # ``text_tokens`` is provided the request runs in **streaming-text mode**:
-        # no list is baked, and :meth:`_preprocess_decode` instead reads one
-        # subword id per step from the streamed ``additional_information.text_token``.
-        if not info_dict.get("text_tokens"):
-            text = info_dict.get("text")
-            if text:
-                info_update["text_tokens"] = self._encode_text_stream(text)
+        # Select the Stage-0 prefill path for this request. Streaming turns in
+        # one generate() call share the request's retained reference state.
+        if uses_raw_reference:
+            # Process the initial raw-reference prompt, including subsequent
+            # scheduler chunks that still belong to that prompt.
+            take, conditioning_len, has_user_audio, reference_rows = self._build_reference_audio_prefill_chunk(
+                input_embeds=input_embeds,
+                info_dict=info_dict,
+                text_tokens=text_tokens,
+                offset=offset,
+                span_len=span_len,
+                prompt_len=prompt_len,
+                input_ids=input_ids,
+            )
+            decode_offset = (
+                0
+                if conditioning_len == 0
+                else (self.speech_delay if has_user_audio else int(info_dict.get("text_prefill_num", 0) or 0))
+            )
+        elif reference_prefilled:
+            # Process a later user-audio turn in the same request. Reference conditioning
+            # is already retained, so the stored prefix length is used to align the
+            # appended user-audio rows.
+            conditioning_len = int(info_dict.get("reference_conditioning_len", 0) or 0)
+            if conditioning_len <= 0:
+                raise ValueError("speaker_reference_prefilled requires reference_conditioning_len")
+            dtype = input_embeds.dtype if input_embeds is not None else self._combined_embeddings.dtype
+            conditioning = torch.zeros(
+                (conditioning_len, self.embedding_dim),
+                device=device,
+                dtype=dtype,
+            )
+            take = self._build_user_audio_prefill_chunk(
+                conditioning=conditioning,
+                input_embeds=input_embeds,
+                text_tokens=text_tokens,
+                offset=offset,
+                span_len=span_len,
+                prompt_len=prompt_len,
+            )
+            decode_offset = self.speech_delay
+            has_user_audio = True
+        else:
+            # Load the precomputed speaker embedding selected by speaker_id.
+            conditioning = self._build_prefill_embeds(device, info_dict, include_text_prefill=False)
+            conditioning_len = int(conditioning.shape[0])
+            legacy_prompt_len = conditioning_len + int(info_dict.get("text_prefill_num", 0) or 0)
+            has_user_audio = self._is_user_audio_prefill_chunk(
+                input_ids=input_ids,
+                offset=offset,
+                conditioning_len=conditioning_len,
+                prompt_len=prompt_len,
+                legacy_prompt_len=legacy_prompt_len,
+            )
+
+            if has_user_audio:
+                take = self._build_user_audio_prefill_chunk(
+                    conditioning=conditioning,
+                    input_embeds=input_embeds,
+                    text_tokens=text_tokens,
+                    offset=offset,
+                    span_len=span_len,
+                    prompt_len=prompt_len,
+                )
+                decode_offset = self.speech_delay
             else:
-                # Absolute-position streaming: seed the buffer with the prefill
-                # segment's own ``text_token`` chunk here instead of relying on it
-                # being absorbed at the first decode step. When that chunk carries a
-                # single id (max_tokens==1) vLLM's one-step segment lookahead swaps
-                # the visible ``text_token`` for the *next* segment's payload before
-                # ``decode_offset==0`` runs, so the prefill id would otherwise be
-                # dropped and every later chunk misaligned (start=1 vs len=0).
-                incoming = info_dict.get("text_token") or []
-                if incoming:
-                    info_update["text_tokens"], _ = _merge_streaming_text_chunk(
-                        [], incoming, info_dict.get("text_token_start")
-                    )
+                target_prefill = self._build_text_prefill_embeds(device, conditioning.dtype, info_dict)
+                prefill_embeds = (
+                    conditioning if target_prefill is None else torch.cat((conditioning, target_prefill), dim=0)
+                )
+                take = prefill_embeds[offset : offset + span_len]
+                total = int(prefill_embeds.shape[0])
+                assert int(take.shape[0]) == span_len, (
+                    f"EasyMagpieTTS prefill chunk [{offset}:{offset + span_len}] is not fully covered by the "
+                    f"assembled context embedding (length {total}). The caller must size prompt_token_ids to "
+                    "[task?] + speaker frames + context-text tokens + text_prefill_num."
+                )
+                decode_offset = int(info_dict.get("text_prefill_num", 0) or 0)
+
+        info_update: dict[str, Any] = {"decode_offset": decode_offset}
+        if offset == 0 and "text_token" in info_dict and not has_user_audio:
+            info_update["text_stream_context_len"] = prompt_len
+        if uses_raw_reference and conditioning_len > 0:
+            info_update.update(
+                speaker_reference_prefilled=True,
+                reference_conditioning_len=conditioning_len,
+                reference_audio_num_rows=reference_rows,
+                reference_prefill_prompt_len=prompt_len,
+            )
+        if has_user_audio:
+            info_update["user_audio_prefilled"] = True
+        if text_tokens_changed:
+            info_update["text_tokens"] = text_tokens
         input_ids_out = torch.full_like(input_ids, _DUMMY_TOKEN_ID)
         return input_ids_out, take, info_update
+
+    def _build_reference_audio_prefill_chunk(
+        self,
+        *,
+        input_embeds: Optional[torch.Tensor],
+        info_dict: dict[str, Any],
+        text_tokens: list[int],
+        offset: int,
+        span_len: int,
+        prompt_len: int,
+        input_ids: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, int, bool, int]:
+        """Overlay deterministic rows around codec-produced speaker conditioning.
+
+        The expanded prompt layout is ``[task? | reference | context text |
+        text prefill or user audio]``. Reference and user rows already contain
+        codec-tower embeddings, so only the surrounding deterministic streams
+        are replaced or added here.
+        """
+        if input_embeds is None:
+            raise RuntimeError("Reference-audio prefill requires vLLM multimodal embeddings")
+        if offset + span_len > prompt_len:
+            raise ValueError(
+                f"Reference-audio chunk [{offset}:{offset + span_len}] exceeds prompt length {prompt_len}"
+            )
+
+        device = input_embeds.device
+        dtype = input_embeds.dtype
+        task_mode_id = self._require_default_task_mode(info_dict)
+        task_rows: Optional[torch.Tensor] = None
+        if self.task_embedding is not None:
+            task_rows = self.task_embedding(torch.tensor([task_mode_id], device=device, dtype=torch.long)).to(dtype)
+        task_len = 0 if task_rows is None else int(task_rows.shape[0])
+
+        context_text = info_dict.get("context_text") or _DEFAULT_CONTEXT_TEXT
+        context_ids = self._encode_context_text(context_text, device)
+        context_rows = self.text_embedding(context_ids).to(dtype)
+        take = input_embeds.clone()
+
+        def overlay(rows: Optional[torch.Tensor], absolute_start: int, *, add: bool = False) -> None:
+            if rows is None or rows.shape[0] == 0:
+                return
+            absolute_end = absolute_start + int(rows.shape[0])
+            overlap_start = max(offset, absolute_start)
+            overlap_end = min(offset + span_len, absolute_end)
+            if overlap_end <= overlap_start:
+                return
+            dst = slice(overlap_start - offset, overlap_end - offset)
+            src = slice(overlap_start - absolute_start, overlap_end - absolute_start)
+            if add:
+                take[dst] += rows[src]
+            else:
+                take[dst].copy_(rows[src])
+
+        # The task row is deterministic even when a chunk does not yet expose
+        # the boundary between variable-length reference and user audio.
+        overlay(task_rows, 0)
+        reference_start = task_len
+        text_prefill_num = int(info_dict.get("text_prefill_num", 0) or 0)
+        reference_rows = int(info_dict.get("reference_audio_num_rows", 0) or 0)
+        if reference_rows <= 0:
+            if input_ids is None:
+                raise ValueError("input_ids are required to locate variable-length reference audio")
+            scan_start = max(reference_start - offset, 0)
+            if offset + span_len > reference_start:
+                reference_chunk = input_ids[scan_start:]
+                boundary = torch.nonzero(reference_chunk != self.arch.audio_input_token_id, as_tuple=False).flatten()
+                if boundary.numel() > 0:
+                    reference_rows = offset + scan_start + int(boundary[0].item()) - reference_start
+        if reference_rows <= 0:
+            if offset + span_len == prompt_len:
+                raise ValueError(
+                    "A fresh request without speaker_id must place reference audio before context rows; "
+                    "a sole final audio marker is valid only for known-speaker or resumed raw-reference turns"
+                )
+            return take, 0, False, 0
+        context_start = reference_start + reference_rows
+        conditioning_len = context_start + int(context_rows.shape[0])
+        trailing_rows = prompt_len - conditioning_len
+        if trailing_rows == text_prefill_num:
+            has_user_audio = False
+        elif trailing_rows >= self.speech_delay:
+            self.arch.require_user_audio_prefill()
+            has_user_audio = True
+        else:
+            raise ValueError(
+                f"Raw-reference prompt has {trailing_rows} trailing rows; expected {text_prefill_num} text-prefill "
+                f"rows or at least {self.speech_delay} user-audio rows"
+            )
+
+        overlay(context_rows, context_start)
+        if has_user_audio:
+            warmup = self._build_user_audio_warmup_embeds(device, dtype, text_tokens)
+            overlay(warmup, prompt_len - self.speech_delay, add=True)
+        else:
+            target_prefill = self._build_text_prefill_embeds(device, dtype, info_dict)
+            overlay(target_prefill, conditioning_len)
+        return take, conditioning_len, has_user_audio, reference_rows
+
+    def _is_user_audio_prefill_chunk(
+        self,
+        *,
+        input_ids: torch.Tensor,
+        offset: int,
+        conditioning_len: int,
+        prompt_len: int,
+        legacy_prompt_len: int,
+    ) -> bool:
+        """Return whether this request chunk contains appended user-audio rows."""
+        if not self.arch.condition_on_user_speech or prompt_len <= legacy_prompt_len:
+            return False
+        # The first scheduling chunk can contain only the ordinary context
+        # prefix. Every later audio chunk contains the expanded placeholder.
+        # Checking it prevents a later text-only streaming update from being
+        # mistaken for another user utterance merely because prompt_len is
+        # cumulative across the preserved Stage-0 session.
+        return offset < conditioning_len or bool(torch.any(input_ids == self.arch.audio_input_token_id).item())
+
+    def _build_user_audio_prefill_chunk(
+        self,
+        *,
+        conditioning: torch.Tensor,
+        input_embeds: Optional[torch.Tensor],
+        text_tokens: list[int],
+        offset: int,
+        span_len: int,
+        prompt_len: int,
+    ) -> torch.Tensor:
+        """Compose one chunk of ``[base conditioning | encoded user speech]``."""
+        if input_embeds is None:
+            raise RuntimeError("Raw user-audio prefill requires vLLM multimodal embeddings")
+        conditioning_len = int(conditioning.shape[0])
+        if prompt_len - conditioning_len < self.speech_delay:
+            raise ValueError("User-audio prefill is shorter than streaming_speech_delay")
+        if offset + span_len > prompt_len:
+            raise ValueError(
+                f"User-audio prefill chunk [{offset}:{offset + span_len}] exceeds prompt length {prompt_len}"
+            )
+
+        take = input_embeds.clone()
+        prefix_end = min(offset + span_len, conditioning_len)
+        if prefix_end > offset:
+            count = prefix_end - offset
+            take[:count].copy_(conditioning[offset:prefix_end])
+
+        # Native inference executes the final ``speech_delay`` user rows as
+        # prefill-like warmup steps with the first target-text tokens. vLLM can
+        # causally prefill these rows together. The only approximation is that
+        # the final warmup row cannot consume the phoneme predicted by its
+        # predecessor until vLLM supports an interleaved prefill callback.
+        warmup_start = prompt_len - self.speech_delay
+        overlap_start = max(offset, warmup_start)
+        overlap_end = min(offset + span_len, prompt_len)
+        if overlap_end > overlap_start:
+            warmup = self._build_user_audio_warmup_embeds(take.device, take.dtype, text_tokens)
+            dst_start = overlap_start - offset
+            dst_end = overlap_end - offset
+            src_start = overlap_start - warmup_start
+            src_end = overlap_end - warmup_start
+            take[dst_start:dst_end] += warmup[src_start:src_end]
+        return take
+
+    def _build_user_audio_warmup_embeds(
+        self,
+        device: torch.device,
+        dtype: torch.dtype,
+        text_tokens: list[int],
+    ) -> torch.Tensor:
+        """Build text and phoneme rows aligned with the user-audio warmup."""
+        rows = torch.zeros((self.speech_delay, self.embedding_dim), device=device, dtype=dtype)
+        prefix_ids = text_tokens[: self.speech_delay]
+        if prefix_ids:
+            ids = torch.tensor(prefix_ids, device=device, dtype=torch.long)
+            rows[: len(prefix_ids)] += self.text_embedding(ids).to(dtype)
+        if self.has_phoneme and self.phonemes_delay < self.speech_delay:
+            bos = torch.full(
+                (1, self.arch.phoneme_stacking_factor),
+                self.phoneme_bos_id,
+                device=device,
+                dtype=torch.long,
+            )
+            rows[self.phonemes_delay : self.phonemes_delay + 1] += self._embed_phoneme(bos).to(dtype)
+        return rows
 
     def _build_prefill_embeds(
         self,
         device: torch.device,
         info_dict: dict[str, Any],
+        *,
+        include_text_prefill: bool = True,
     ) -> torch.Tensor:
         """Assemble the full ``(T_ctx, embedding_dim)`` prefill context embedding::
 
@@ -729,14 +1214,12 @@ class EasyMagpieTTSForConditionalGeneration(
 
         from the per-request inputs:
 
-        * speaker context audio — either ``speaker_id`` (a known speaker whose
-          embedding is precomputed model state, see
-          :meth:`_resolve_speaker_embedding`) or, for custom / one-off voices, a
-          2-D ``(T_audio, embedding_dim)`` ``speaker_embedding`` tensor.
+        * ``speaker_id`` — identifies a known speaker whose embedding is stored
+          in the converted artifact.
         * ``context_text`` — a plain string (e.g. ``"[EN]"``); tokenized in-model
           and embedded through the baked per-subword ``text_embedding`` table.
-        * ``task_mode_id`` — selects the per-mode task ("service token")
-          embedding row; prepended only when the checkpoint has a task table.
+        * ``task_mode_id`` — must be row 0; the default task ("service token")
+          embedding row is prepended when the checkpoint has a task table.
 
         Returns the full conditioning plus request-specific causal text prefix;
         per-chunk slicing is done by :meth:`_preprocess_prefill`.
@@ -749,20 +1232,18 @@ class EasyMagpieTTSForConditionalGeneration(
         cached instance is safe.
         """
         speaker_id = info_dict.get("speaker_id")
+        if not speaker_id:
+            raise ValueError("Known-speaker prefill requires additional_information.speaker_id")
         context_text = info_dict.get("context_text") or _DEFAULT_CONTEXT_TEXT
-        if self.task_embedding is not None:
-            task_mode_id = int(info_dict.get("task_mode_id", 0) or 0)
-            task_mode_id = max(0, min(task_mode_id, self.num_task_embeddings - 1))
-        else:
-            task_mode_id = 0
+        task_mode_id = self._require_default_task_mode(info_dict)
 
-        # Custom raw-tensor voices (no speaker_id) are one-off, so skip the cache.
-        cache_key = (task_mode_id, speaker_id, context_text, str(device)) if speaker_id else None
-        if cache_key is not None:
-            cached = self._prefill_cache.get(cache_key)
-            if cached is not None:
-                target_prefill = self._build_text_prefill_embeds(device, self._combined_embeddings.dtype, info_dict)
-                return cached if target_prefill is None else torch.cat((cached, target_prefill), dim=0)
+        cache_key = (task_mode_id, speaker_id, context_text, str(device))
+        cached = self._prefill_cache.get(cache_key)
+        if cached is not None:
+            if not include_text_prefill:
+                return cached
+            target_prefill = self._build_text_prefill_embeds(device, self._combined_embeddings.dtype, info_dict)
+            return cached if target_prefill is None else torch.cat((cached, target_prefill), dim=0)
 
         dtype = self._combined_embeddings.dtype
         parts: list[torch.Tensor] = []
@@ -772,8 +1253,8 @@ class EasyMagpieTTSForConditionalGeneration(
             task_row = self.task_embedding(torch.tensor([task_mode_id], device=device, dtype=torch.long))
             parts.append(task_row.to(dtype))
 
-        # Speaker-encoded context audio (known-speaker state or custom tensor).
-        parts.append(self._resolve_speaker_embedding(device, info_dict))
+        # Speaker-encoded context audio stored in the converted checkpoint.
+        parts.append(self._load_known_speaker_embedding(speaker_id, device, dtype))
 
         # Context text: tokenized in-model and embedded through the baked table.
         ctx_ids = self._encode_context_text(context_text, device)
@@ -781,8 +1262,9 @@ class EasyMagpieTTSForConditionalGeneration(
             parts.append(self.text_embedding(ctx_ids).to(dtype))
 
         embeds = torch.cat(parts, dim=0)
-        if cache_key is not None:
-            self._prefill_cache[cache_key] = embeds
+        self._prefill_cache[cache_key] = embeds
+        if not include_text_prefill:
+            return embeds
         target_prefill = self._build_text_prefill_embeds(device, dtype, info_dict)
         return embeds if target_prefill is None else torch.cat((embeds, target_prefill), dim=0)
 
@@ -823,30 +1305,13 @@ class EasyMagpieTTSForConditionalGeneration(
             rows[bos_row : bos_row + 1] += self._embed_phoneme(bos).to(dtype)
         return rows
 
-    def _resolve_speaker_embedding(self, device: torch.device, info_dict: dict[str, Any]) -> torch.Tensor:
-        """Return the speaker context-audio embedding on ``device`` in model dtype.
-
-        For a known ``speaker_id`` the embedding is read from disk by
-        :meth:`_load_known_speaker_embedding`; this only ever runs on a
-        prefill-cache miss (see :meth:`_build_prefill_embeds`), i.e. once per
-        ``(speaker_id, context_text, task)`` combo, so there is no separate
-        speaker-embedding table — the assembled prefill cache subsumes it. Falls
-        back to a raw ``speaker_embedding`` tensor (custom / one-off voice),
-        copied H2D here. Exactly one of the two must be supplied.
-        """
-        dtype = self._combined_embeddings.dtype
-        speaker_id = info_dict.get("speaker_id")
-        if speaker_id:
-            return self._load_known_speaker_embedding(speaker_id, device, dtype)
-
-        speaker_embedding = info_dict.get("speaker_embedding")
-        assert isinstance(speaker_embedding, torch.Tensor) and speaker_embedding.ndim == 2, (
-            "EasyMagpieTTS preprocess expects additional_information.speaker_id (a known speaker) or "
-            "speaker_embedding as a 2-D (T_audio, embedding_dim) tensor (the speaker-encoded context "
-            f"audio); got speaker_embedding={type(speaker_embedding).__name__}"
-            + (f" with ndim={speaker_embedding.ndim}" if isinstance(speaker_embedding, torch.Tensor) else "")
-        )
-        return speaker_embedding.to(device=device, dtype=dtype)
+    @staticmethod
+    def _require_default_task_mode(info_dict: dict[str, Any]) -> int:
+        """Reject task rows that the serving implementation does not support."""
+        task_mode_id = int(info_dict.get("task_mode_id", 0) or 0)
+        if task_mode_id != 0:
+            raise ValueError(f"Only task_mode_id=0 is supported; got {task_mode_id}")
+        return task_mode_id
 
     def _load_known_speaker_embedding(self, speaker_id: str, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
         """Read one known speaker's embedding from ``<model_path>/speaker_embeddings/<id>.pt``.
@@ -868,8 +1333,7 @@ class EasyMagpieTTSForConditionalGeneration(
             known = sorted(os.path.splitext(os.path.basename(p))[0] for p in glob.glob(os.path.join(spk_dir, "*.pt")))
             raise AssertionError(
                 f"EasyMagpieTTS preprocess got unknown speaker_id {speaker_id!r}; known speakers: {known}. "
-                "Register it under the checkpoint's speaker_embeddings/ dir, or pass a raw "
-                "speaker_embedding tensor for a custom voice."
+                "Register it under the checkpoint's speaker_embeddings/ dir, or supply raw reference audio."
             )
         loaded = torch.load(path, map_location="cpu")
         embedding = loaded["speaker_encoding"] if isinstance(loaded, dict) else loaded
@@ -880,19 +1344,23 @@ class EasyMagpieTTSForConditionalGeneration(
         )
         return embedding.to(device=device, dtype=dtype)
 
-    def _maybe_set_lt_sampling_params(self, info_dict: dict[str, Any]) -> None:
-        """Apply per-request audio sampling params to the local transformer.
+    def _maybe_set_code_sampling_params(self, info_dict: dict[str, Any]) -> None:
+        """Read optional model-wide acoustic sampling overrides.
 
-        Reads ``temperature`` / ``top_k`` (alias ``topk``) from the request's
-        ``additional_information`` and stores them on the code predictor. Absent
-        keys leave the existing defaults untouched.
+        CUDA graph replay does not support per-request temperature or top-k.
+        Supporting them requires fixed-address per-row inputs populated before
+        replay. Top-k would mask candidate ranks within a fixed-width selection.
         """
+        top_k = info_dict.get("top_k", info_dict.get("topk"))
+        if top_k is not None:
+            if self.arch.acoustic_predictor_type == "acoustic_codes_predictor" and top_k != self.code_predictor.top_k:
+                raise ValueError(
+                    f"Can't set top_k per request for EasyMagpie v2 (fixed at {self.code_predictor.top_k})."
+                )
+            self.code_predictor.top_k = int(top_k)
         temperature = info_dict.get("temperature")
         if temperature is not None:
             self.code_predictor.temperature = float(temperature)
-        top_k = info_dict.get("top_k", info_dict.get("topk"))
-        if top_k is not None:
-            self.code_predictor.top_k = int(top_k)
 
     def _get_text_tokenizer(self):
         """Lazily load target/context tokenization from the model directory."""
@@ -917,7 +1385,7 @@ class EasyMagpieTTSForConditionalGeneration(
         HF special tokens are disabled so the raw ids index the baked
         ``text_embedding`` table directly, and the trailing text-EOS id closes
         the stream. One id is consumed per decode step (see
-        :meth:`_preprocess_decode`); once exhausted the text channel is masked
+        :meth:`_prepare_decode_row`); once exhausted the text channel is masked
         off.
         """
         tok = self._get_text_tokenizer()
@@ -995,15 +1463,32 @@ class EasyMagpieTTSForConditionalGeneration(
             has_task_embedding=num_task_embeddings > 0,
         )
 
-    def _preprocess_decode(
-        self,
-        input_ids: torch.Tensor,
-        start: int,
-        device: torch.device,
-        info_dict: dict[str, Any],
-    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
+    def _preprocess_decode_rows(
+        self, input_ids: torch.Tensor, start: int, req_infos: list[dict[str, Any]]
+    ) -> tuple[torch.Tensor, list[dict[str, Any]]]:
+        controls, updates = [], []
+        for offset, info in enumerate(req_infos, start):
+            row, update = self._prepare_decode_row(offset, input_ids.device, info)
+            controls.extend(row)
+            updates.append(update)
+
+        # Keep scalar controls together so a decode group needs one pinned upload.
+        slots = slice(start, start + len(req_infos))
+        device_controls = index_to_device(controls, input_ids.device).view(len(req_infos), 4)
+        self._dec_text_tokens[slots].copy_(device_controls[:, 0])
+        self._dec_text_mask[slots].copy_(device_controls[:, 1])
+        self._dec_audio_valid[slots].copy_(device_controls[:, 2])
+        if self.has_phoneme:
+            self._dec_phoneme_valid[slots].copy_(device_controls[:, 3])
+        embeds = self._combined_embeddings.new_zeros((len(req_infos), self.embedding_dim))
+        return embeds, updates
+
+    def _prepare_decode_row(
+        self, start: int, device: torch.device, info_dict: dict[str, Any]
+    ) -> tuple[tuple[int, int, int, int], dict[str, Any]]:
         decode_offset = int(info_dict.get("decode_offset", 0) or 0)
         info_update: dict[str, Any] = {"decode_offset": decode_offset + 1}
+        gpu_state = info_dict.get("gpu_state", {})
 
         # ── Text channel ── (delay 0: one subword per step from step 0). The text
         # stream leads the phoneme/audio streams by their respective delays. The
@@ -1039,59 +1524,51 @@ class EasyMagpieTTSForConditionalGeneration(
             text_tokens, appended = _merge_streaming_text_chunk(text_tokens, incoming, text_token_start)
             if appended:
                 info_update["text_tokens"] = text_tokens
-        if decode_offset < len(text_tokens):
-            self._dec_text_tokens[start] = int(text_tokens[decode_offset])
-            self._dec_text_mask[start] = 1
-        else:
-            self._dec_text_mask[start] = 0
+        text_valid = decode_offset < len(text_tokens)
+        text_id = int(text_tokens[decode_offset]) if text_valid else _DUMMY_TOKEN_ID
 
         # ── Phoneme channel ── opens at decode step == ``phonemes_delay`` (seeded
         # with phoneme BOS), then feeds back the previous step's prediction, and
         # closes one step after the model emits the phoneme EOS (sticky flag).
+        phoneme_valid = 0
         if self.has_phoneme:
-            phoneme_ended = bool(info_dict.get("phoneme_ended", False))
-            feed_eos = False
-            if phoneme_ended or decode_offset < self.phonemes_delay:
-                self._dec_phoneme_valid[start] = 0
-            elif decode_offset == self.phonemes_delay:
-                self._dec_phoneme_tokens[start].fill_(self.phoneme_bos_id)
-                self._dec_phoneme_valid[start] = 1
+            last_phon = gpu_state.get("last_phoneme_token")
+            state = self._dec_phoneme_state[start]
+            has_feedback = isinstance(last_phon, torch.Tensor) and last_phon.numel() > 0
+            if has_feedback:
+                state.copy_(last_phon.reshape(-1), non_blocking=True)
             else:
-                last_phon = info_dict.get("last_phoneme_token")
-                if isinstance(last_phon, torch.Tensor) and last_phon.numel() > 0:
-                    p = last_phon.to(device=device, dtype=torch.long).reshape(-1)[: self.arch.phoneme_stacking_factor]
-                    self._dec_phoneme_tokens[start, : p.shape[0]].copy_(p)
-                    self._dec_phoneme_valid[start] = 1
-                    feed_eos = bool((p == self.phoneme_eos_id).any())
-                else:
-                    self._dec_phoneme_valid[start] = 0
-            if phoneme_ended or feed_eos:
-                info_update["phoneme_ended"] = True
+                state[-1].zero_()
+            if decode_offset == self.phonemes_delay:
+                state[:-1].fill_(self.phoneme_bos_id)
+                phoneme_valid = 1
+            elif has_feedback and decode_offset > self.phonemes_delay:
+                phoneme_valid = _PHONEME_FEEDBACK
 
         # ── Audio channel ── opens at decode step == ``speech_delay`` (seeded with
         # audio BOS), then feeds back the previous frame's codes. For the leading
         # ``speech_delay`` steps the channel is masked off (only text/phoneme
-        # condition the backbone); the local transformer still runs for CUDA-graph
+        # condition the backbone); the acoustic predictor still runs for CUDA-graph
         # stability but its codes for those frames are discarded by the caller and
         # never fed back here.
-        if decode_offset < self.speech_delay:
-            self._dec_audio_valid[start] = 0
-        elif decode_offset == self.speech_delay:
-            self._dec_audio_codes[start].fill_(self.arch.audio_bos_id)
-            self._dec_audio_valid[start] = 1
-        else:
-            last_codes = info_dict.get("last_audio_codes")
+        if decode_offset == self.speech_delay:
+            if info_dict.get("user_audio_prefilled") and self.arch.use_user_speaking_end_token:
+                # Native multiturn inference places USER_SPEAKING_END in the
+                # input slot that predicts the first agent acoustic frame.
+                self._dec_audio_codes[start].fill_(self.arch.audio_user_speaking_end_id)
+            else:
+                self._dec_audio_codes[start].fill_(self.arch.audio_bos_id)
+        elif decode_offset > self.speech_delay:
+            last_codes = gpu_state.get("last_audio_codes")
             if isinstance(last_codes, torch.Tensor) and last_codes.numel() > 0:
                 c = last_codes.to(device=device, dtype=torch.long).reshape(-1)[: self.num_codebooks]
                 self._dec_audio_codes[start, : c.shape[0]].copy_(c)
-                self._dec_audio_valid[start] = 1
             else:
-                # Fallback (should not happen once audio has started): seed BOS.
+                # Recover an active channel with no previous frame by seeding BOS.
                 self._dec_audio_codes[start].fill_(self.arch.audio_bos_id)
-                self._dec_audio_valid[start] = 1
 
-        inputs_embeds_out = torch.zeros((1, self.embedding_dim), device=device, dtype=self._combined_embeddings.dtype)
-        return input_ids, inputs_embeds_out, info_update
+        audio_valid = decode_offset >= self.speech_delay
+        return (text_id, int(text_valid), int(audio_valid), phoneme_valid), info_update
 
     def postprocess(self, hidden_states: torch.Tensor, multimodal_outputs: Optional[dict[str, Any]] = None, **_: Any):
         """Stash the last frame's codes (and phoneme) for the next decode step."""
@@ -1103,9 +1580,8 @@ class EasyMagpieTTSForConditionalGeneration(
 
         out: dict[str, Any] = {}
         mm = multimodal_outputs or {}
-        # The codes key depends on the emission mode (see make_omni_output):
-        # single-stage uses "model_outputs", two-stage uses "audio_codes" /
-        # nested "codes.audio". Read whichever is present.
+        # Two-stage output uses codes.audio, which the runner may flatten.
+        # Single-stage output uses model_outputs.
         audio_codes = mm.get("audio_codes")
         if audio_codes is None:
             audio_codes = mm.get("model_outputs")
@@ -1116,9 +1592,9 @@ class EasyMagpieTTSForConditionalGeneration(
             elif "codes.audio" in mm:
                 audio_codes = mm.get("codes.audio")
         if isinstance(audio_codes, torch.Tensor) and audio_codes.numel() > 0:
-            out["last_audio_codes"] = audio_codes[last : last + 1].detach()
+            out["gpu_state"] = {"last_audio_codes": audio_codes[last : last + 1]}
         if self.has_phoneme:
-            out["last_phoneme_token"] = self._dec_phoneme_tokens[last : last + 1].detach().clone()
+            out.setdefault("gpu_state", {})["last_phoneme_token"] = self._dec_phoneme_state[last : last + 1]
         return out
 
     # ------------------------------------------------------------------
@@ -1130,17 +1606,33 @@ class EasyMagpieTTSForConditionalGeneration(
     # HF Nemotron-H naming + Mamba/MoE packing). The TTS submodules are copied
     # manually.
     _TTS_PREFIX_MAP = {
+        "audio_encoder.": "codec_encoder.audio_encoder.",
+        "semantic_audio_encoder.": "codec_encoder.semantic_audio_encoder.",
+        "reference_speaker_encoder.": "codec_encoder.reference_speaker_encoder.",
         "local_transformer.": "code_predictor.local_transformer.",
         "local_transformer_in_projection.": "code_predictor.local_transformer_in_projection.",
         "local_transformer_audio_out_projection.": "code_predictor.local_transformer_audio_out_projection.",
         "local_transformer_out_projections.": "code_predictor.local_transformer_out_projections.",
         "audio_embeddings.": "code_predictor.audio_embeddings.",
         "audio_in_projection.": "code_predictor.audio_in_projection.",
+        "audio_code_projection.": "code_predictor.audio_embedder.audio_code_projection.",
+        "audio_special_embeddings.": "code_predictor.audio_embedder.audio_special_embeddings.",
         "phoneme_embeddings.": "phoneme_embeddings.",
         "phoneme_final_proj.": "phoneme_final_proj.",
         "text_embedding.": "text_embedding.",
         "task_embedding.": "task_embedding.",
     }
+
+    def _validate_audio_encoder_artifacts(self) -> None:
+        """Validate optional raw-audio files once, while constructing the model."""
+        required = ("codec_encoder.json", "codec_encoder.safetensors")
+        missing = [name for name in required if not os.path.isfile(os.path.join(self.model_path, name))]
+        if missing:
+            raise FileNotFoundError(
+                "This EasyMagpie artifact declares raw-audio support, but "
+                f"{', '.join(missing)} is missing from {self.model_path}. "
+                "Re-run convert_to_vllm.py with --bundle-audio-encoders."
+            )
 
     def _remap_tts_key(self, name: str) -> Optional[str]:
         """Map a raw checkpoint key to its in-model parameter path (or ``None``)."""
@@ -1156,20 +1648,28 @@ class EasyMagpieTTSForConditionalGeneration(
         Nemotron-H names) and the TTS submodules at top level
         (``audio_embeddings.*``, ``local_transformer.*``, ``phoneme_*``,
         ``text_embedding.*``, projection heads). Backbone weights are routed to
-        :meth:`NemotronHModel.load_weights` (which handles HF naming + Mamba/MoE
-        packing); TTS weights are copied directly by name.
+        ``AutoWeightsLoader`` with the Nemotron-H mapper; TTS weights are copied
+        directly by name.
         """
-        own_params = dict(self.named_parameters())
+        # The codec's fixed STFT windows are persistent buffers in the
+        # standalone safetensors shard and must be restored alongside weights.
+        own_params = {**dict(self.named_parameters()), **dict(self.named_buffers())}
         loaded: set[str] = set()
         backbone_weights: list[tuple[str, torch.Tensor]] = []
+        predictor_weights: list[tuple[str, torch.Tensor]] = []
 
         for name, tensor in weights:
             if name.startswith("decoder."):
                 backbone_weights.append((name[len("decoder.") :], tensor))
                 continue
+            if name.startswith("acoustic_codes_predictor."):
+                predictor_weights.append((name[len("acoustic_codes_predictor.") :], tensor))
+                continue
             mapped = self._remap_tts_key(name)
             if mapped is None:
                 # Unrelated checkpoint section (codec, speaker encoder, CAS, etc.).
+                continue
+            if mapped.startswith("codec_encoder.") and self.codec_encoder is None:
                 continue
             if mapped.startswith("task_embedding.") and self.task_embedding is None:
                 # Single-mode model: checkpoint may still ship an (unused) table.
@@ -1192,19 +1692,17 @@ class EasyMagpieTTSForConditionalGeneration(
                 target.data.copy_(tensor.to(target.dtype))
             loaded.add(mapped)
 
-        # ``NemotronHModel.load_weights`` (the inner model) does *not* apply the
-        # HF->vLLM renaming that lives on the ``NemotronHForCausalLM`` wrapper, so
-        # raw HF names such as ``embeddings.weight`` / ``...mixer.A_log`` would not
-        # match the inner param names (``embed_tokens.weight`` / ``...mixer.A``).
-        # Apply that mapper here so the converted checkpoint can keep stock HF
-        # Nemotron-H names. The wrapper's ``backbone -> model`` prefix rule is a
-        # no-op here because we already stripped the ``decoder.`` prefix.
-        backbone_weights = list(NemotronHForCausalLM.hf_to_vllm_mapper.apply(backbone_weights))
-        backbone_loaded = self.backbone.load_weights(backbone_weights)
+        backbone_loaded = AutoWeightsLoader(self.backbone).load_weights(
+            backbone_weights, mapper=NemotronHForCausalLM.hf_to_vllm_mapper
+        )
         loaded |= {f"backbone.{n}" for n in backbone_loaded}
+        if predictor_weights:
+            predictor_loaded = self.code_predictor.load_weights(predictor_weights)
+            loaded |= {f"code_predictor.{n}" for n in predictor_loaded}
 
-        # Derived runtime state.
-        self.code_predictor.init_forbidden_mask()
+        # Derived runtime state used by the v1 local transformer.
+        if hasattr(self.code_predictor, "init_forbidden_mask"):
+            self.code_predictor.init_forbidden_mask()
 
         logger.info("Loaded %d weights for EasyMagpieTTSForConditionalGeneration", len(loaded))
         return loaded

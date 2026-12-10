@@ -1,4 +1,5 @@
-# Copyright (c) 2020, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2020, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -289,7 +290,6 @@ def get_full_path(
             if data_dir is None:
                 data_dir = os.path.dirname(manifest_file)
 
-            # assume audio_file path is relative to data_dir
             audio_file_path = os.path.join(data_dir, audio_file)
 
             if is_datastore_path(audio_file_path):

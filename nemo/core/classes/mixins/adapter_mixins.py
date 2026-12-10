@@ -1,4 +1,5 @@
-# Copyright (c) 2022, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -29,6 +30,8 @@ ADAPTER_REGISTRY = {}
 
 @dataclass
 class AdapterRegistryInfo:
+    """Registration metadata for an adapter module."""
+
     base_class: type
     adapter_class: type
 
@@ -619,7 +622,9 @@ class AdapterModuleMixin(ABC):
             supported_adapter_types = self.get_accepted_adapter_types()
 
         if len(supported_adapter_types) > 0:
-            test = model_utils.import_class_by_path(adapter_cfg['_target_'])
+            from nemo.core.classes.common import _get_allowed_target_class
+
+            test = _get_allowed_target_class(adapter_cfg['_target_'])
             for _type in supported_adapter_types:
                 # TODO: (@adithyare) should revisit if subclass is the best check...
                 if issubclass(test, _type):

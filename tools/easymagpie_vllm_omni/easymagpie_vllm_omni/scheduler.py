@@ -1,4 +1,5 @@
-# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -30,98 +31,12 @@ from vllm_omni.distributed.omni_connectors.transfer_adapter.chunk_transfer_adapt
 
 
 class EasyMagpieARAsyncScheduler(OmniARAsyncScheduler):
-    """Forward each chunk's token limit and additional information.
-
-    This class also works around a bug in vLLM-Omni's async segment-stop
-    handling that deadlocks paced streaming sessions. On a resumable segment
-    stop, ``OmniARScheduler.update_from_output`` does::
-
-        request.async_tokens_to_discard = 1        # hardcoded
-        request.num_output_placeholders = 0
-
-    i.e. it assumes exactly one async token is in flight and, unlike omni's own
-    *resume* path, it never rolls ``num_computed_tokens`` back for the tokens it
-    is about to discard. Combined with vLLM 0.24's async accounting (a discarded
-    token returns early from ``AsyncScheduler._update_request_with_output``
-    without decrementing ``num_output_placeholders``) this leaves the re-admitted
-    session in an unschedulable state:
-
-    * a leaked placeholder (``placeholders>0`` with ``num_computed==num_tokens``)
-      permanently trips the scheduler's async skip-optimisation, or
-    * ``num_computed_tokens == num_tokens`` with ``placeholders==0`` yields
-      ``num_new_tokens==0``.
-
-    Either way the request is never scheduled again and paced clients hang.
-
-    The fix mirrors omni's resume path: snapshot the *true* number of in-flight
-    async tokens at the moment of the stop, then after ``update_from_output`` set
-    ``async_tokens_to_discard`` to that count (0 when nothing is in flight, so no
-    spurious discard) and roll ``num_computed_tokens`` back by the same amount.
-
-    TODO(upstream): fix ``OmniARScheduler.update_from_output`` directly so the
-    segment-stop branch uses ``async_tokens_to_discard = num_output_placeholders``
-    and ``num_computed_tokens -= num_output_placeholders`` (matching the resume
-    branch), then drop this override.
-    """
-
-    def _update_request_with_output(self, request: Request, new_token_ids):
-        new_token_ids, stopped = super()._update_request_with_output(request, new_token_ids)
-        if stopped:
-            # After super() has decremented the placeholder for the stopping
-            # token, ``num_output_placeholders`` is the number of *other* async
-            # tokens still in flight for this request — the value omni's stop
-            # handler should have used but overwrites with a hardcoded 1. Record
-            # it so update_from_output can restore the correct accounting. Only
-            # tracked while inside update_from_output, so there is no per-step
-            # cost beyond the (rare) segment stops themselves.
-            pending = getattr(self, "_emp_stopped_this_step", None)
-            if pending is not None:
-                pending.append((request, request.num_output_placeholders))
-        return new_token_ids, stopped
-
-    def update_from_output(self, scheduler_output, model_runner_output):
-        self._emp_stopped_this_step = []
-        try:
-            outputs = super().update_from_output(scheduler_output, model_runner_output)
-            for request, snap in self._emp_stopped_this_step:
-                # Only correct resumable stops where omni actually armed a discard.
-                if getattr(request, "async_tokens_to_discard", 0) > 0:
-                    request.async_tokens_to_discard = snap
-                    if snap > 0:
-                        request.num_computed_tokens -= snap
-        finally:
-            self._emp_stopped_this_step = None
-        return outputs
-
-    def _handle_stopped_request(self, request: Request) -> bool:
-        # The input engine queues ``None`` after the final StreamingInput but
-        # leaves the existing session's ``resumable`` flag set. Clear it before
-        # the base handler consumes the sentinel so the chunk-transfer adapter
-        # emits a true terminal payload and releases request-persistent codec
-        # state. An empty queue still means "waiting for more websocket input".
-        streaming_queue = getattr(request, "streaming_queue", None)
-        if getattr(request, "resumable", False) and streaming_queue and streaming_queue[0] is None:
-            request.resumable = False
-        return super()._handle_stopped_request(request)
+    """Keep incremental EasyMagpie prompts schedulable between segments."""
 
     def _update_request_as_session(self, session: Request, update: StreamingUpdate) -> None:
-        outstanding_async_tokens = getattr(session, "num_output_placeholders", 0)
         super()._update_request_as_session(session, update)
-
-        # Upstream hardcodes one discard on resume even when multiple async
-        # outputs are outstanding. Its rollback is otherwise correct, so retain
-        # it and replace only the discard count with the captured real value.
-        if outstanding_async_tokens > 0 and getattr(session, "async_tokens_to_discard", 0) > 0:
-            session.async_tokens_to_discard = outstanding_async_tokens
-
-        new_max_tokens = getattr(update, "max_tokens", None)
-        if new_max_tokens is not None:
-            session.max_tokens = new_max_tokens
-
-        if self.vllm_config.model_config.stage_id == 0:
-            new_info = getattr(update, "additional_information", None)
-            if new_info is not None:
-                session.additional_information = new_info
+        if update.additional_information is not None:
+            session.additional_information = update.additional_information
 
         # Defensive guard: if a resumed session has every token already computed
         # (``num_computed_tokens >= num_tokens``), the upstream scheduler computes
@@ -146,37 +61,56 @@ def _codec_payload_frames(info, num_quantizers: int) -> int:
     raise ValueError(f"invalid native codec payload shape: {tuple(audio.shape)}")
 
 
-def _poll_native_codec_chunk_unlocked(adapter: OmniChunkTransferAdapter, request: Request) -> bool:
-    """Receive a chunk without resetting the vLLM state-cache position."""
-    old_num_computed_tokens = request.num_computed_tokens
-    # Async-chunk prewarm may install one unscheduled placeholder before the
-    # first real payload. Only tokens with materialized state are retained.
-    old_prompt = list(request.prompt_token_ids or [])[:old_num_computed_tokens]
-    old_all_token_ids = list(request._all_token_ids)[:old_num_computed_tokens]
+def _set_segment_finished(outputs, request_id: str, value: bool) -> None:
+    """Set the streaming-boundary bit on one scheduler output."""
+    if not isinstance(outputs, dict):
+        return
+    for client_outputs in outputs.values():
+        for output in getattr(client_outputs, "outputs", ()):
+            if getattr(output, "request_id", None) == request_id:
+                output.is_segment_finished = value
 
-    received = OmniChunkTransferAdapter._poll_single_request(adapter, request)
-    if not received:
-        request.prompt_token_ids = old_prompt
-        request._all_token_ids[:] = old_all_token_ids
-        request.num_prompt_tokens = len(old_prompt)
-        request.num_computed_tokens = old_num_computed_tokens
-        request.update_block_hashes()
-        return False
 
-    frames = _codec_payload_frames(request.additional_information, adapter._easymagpie_num_quantizers)
+def _poll_native_codec_chunk(adapter: OmniChunkTransferAdapter, entry) -> bool:
+    """Serialize codec cache-position updates with the scheduler."""
+    with adapter._easymagpie_chunk_lock:
+        return OmniChunkTransferAdapter._poll_single_request(adapter, entry)
+
+
+def _commit_native_codec_chunk(adapter: OmniChunkTransferAdapter, request: Request, result, **kwargs) -> bool:
+    """Append new frames at the existing codec cache position."""
+    payload, _ = result
+    if not payload:
+        return OmniChunkTransferAdapter._commit_received_chunk(adapter, request, result, **kwargs)
+
+    old_computed = request.num_computed_tokens
+    old_prompt = list(request.prompt_token_ids or [])[:old_computed]
+    old_all_tokens = list(request._all_token_ids)[:old_computed]
+
+    # Each chunk is a snapshot of new frames. Controls without codes must
+    # replace consumed audio and any prewarm payload in the worker input.
+    payload.setdefault("meta", {})["replace_runtime_additional_information"] = True
+    frames = _codec_payload_frames(payload, adapter._easymagpie_num_quantizers)
+    received = OmniChunkTransferAdapter._commit_received_chunk(adapter, request, result, **kwargs)
     placeholders = [0] * frames
     request.prompt_token_ids = old_prompt + placeholders
-    request._all_token_ids[:] = old_all_token_ids + placeholders
+    request._all_token_ids[:] = old_all_tokens + placeholders
     request.num_prompt_tokens = len(request.prompt_token_ids)
-    request.num_computed_tokens = old_num_computed_tokens
+    request.num_computed_tokens = old_computed
     request.update_block_hashes()
-    return True
+    return received
 
 
-def _poll_native_codec_chunk(adapter: OmniChunkTransferAdapter, request: Request) -> bool:
-    """Publish connector readiness only after the request payload is coherent."""
-    with adapter._easymagpie_chunk_lock:
-        return _poll_native_codec_chunk_unlocked(adapter, request)
+def _codec_segment_resets_state(request: Request) -> bool:
+    """Whether the completed Stage-1 segment is a dialogue utterance boundary."""
+    payload = getattr(request, "additional_information", None)
+    if payload is None:
+        payload = getattr(request, "model_intermediate_buffer", None)
+    meta = payload.get("meta", {}) if isinstance(payload, dict) else {}
+    codec_streaming = meta.get("codec_streaming") if isinstance(meta, dict) else None
+    if isinstance(codec_streaming, torch.Tensor):
+        return codec_streaming.numel() == 1 and not bool(codec_streaming.item())
+    return codec_streaming is False
 
 
 class EasyMagpieCodecScheduler(OmniGenerationScheduler):
@@ -194,9 +128,18 @@ class EasyMagpieCodecScheduler(OmniGenerationScheduler):
         adapter._easymagpie_chunk_lock = threading.Lock()
         adapter._easymagpie_num_quantizers = num_quantizers
         adapter._poll_single_request = MethodType(_poll_native_codec_chunk, adapter)
+        adapter._commit_received_chunk = MethodType(_commit_native_codec_chunk, adapter)
+        self._easymagpie_reset_on_update: set[str] = set()
+
+    def add_request(self, request: Request) -> None:
+        # The terminal text update also prewarms Stage 1. Wait for the
+        # connector's terminal chunk so queued audio can drain first.
+        if not request.resumable and request.request_id in self.requests:
+            return
+        super().add_request(request)
 
     def _update_request_as_session(self, session: Request, update: StreamingUpdate) -> None:
-        """Resume connector polling without resetting the stateful codec.
+        """Resume a text chunk, or reset Stage 1 for a new dialogue reply.
 
         Every incremental text update prewarms downstream stages again. vLLM
         turns the duplicate Stage-1 request into a streaming update, but the
@@ -205,6 +148,12 @@ class EasyMagpieCodecScheduler(OmniGenerationScheduler):
         codec input; it only signals that another upstream segment is coming.
         Keep the append-only prompt position and vLLM-managed codec state intact.
         """
+        reset_on_update = getattr(self, "_easymagpie_reset_on_update", set())
+        if session.request_id in reset_on_update:
+            reset_on_update.discard(session.request_id)
+            self.chunk_transfer_adapter.segment_finished_requests.discard(session.request_id)
+            return super()._update_request_as_session(session, update)
+
         prompt_token_ids = session.prompt_token_ids
         all_token_ids = list(session._all_token_ids)
         num_prompt_tokens = session.num_prompt_tokens
@@ -221,10 +170,47 @@ class EasyMagpieCodecScheduler(OmniGenerationScheduler):
         session.update_block_hashes()
 
     def _handle_stopped_request(self, request: Request) -> bool:
+        adapter = self.chunk_transfer_adapter
+        segment_boundary = request.request_id in adapter.segment_finished_requests
+        reset_codec = _codec_segment_resets_state(request)
+        if reset_codec:
+            # Arm the reset before the base handler consumes a queued update;
+            # it calls our _update_request_as_session override synchronously.
+            self._easymagpie_reset_on_update.add(request.request_id)
+
         finished = super()._handle_stopped_request(request)
-        stopped_sessions = getattr(self, "_easymagpie_stopped_sessions", None)
-        if not finished and stopped_sessions is not None:
-            stopped_sessions.append(request)
+        if finished:
+            self._easymagpie_reset_on_update.discard(request.request_id)
+        else:
+            if reset_codec and request.request_id in self._easymagpie_reset_on_update:
+                # The connector can supply the next reply before a deferred prewarm
+                # update is consumed. Clear the completed reply before polling again.
+                with adapter._easymagpie_chunk_lock:
+                    self._release_replaced_streaming_prompt_cache(request)
+                    request.prompt_token_ids = []
+                    request._all_token_ids.clear()
+                    request._output_token_ids.clear()
+                    request.block_hashes.clear()
+                    request.num_prompt_tokens = 0
+                    request.num_computed_tokens = 0
+                    self._easymagpie_reset_on_update.discard(request.request_id)
+            segment_requests = getattr(self, "_easymagpie_segment_requests", None)
+            if segment_requests is not None:
+                segment_requests.add(request.request_id)
+            if not reset_codec and request.num_computed_tokens > 0:
+                stopped_sessions = getattr(self, "_easymagpie_stopped_sessions", None)
+                if stopped_sessions is not None:
+                    stopped_sessions.append(request)
+
+        if segment_boundary:
+            # TODO(vLLM-Omni upstream): metadata-only boundaries become ready
+            # without scheduling tokens, so the adapter never consumes these
+            # readiness entries. Clear them exactly when Stage 1 consumes the
+            # boundary; otherwise the next turn schedules its prewarm token
+            # against the previous codec payload.
+            adapter.segment_finished_requests.discard(request.request_id)
+            adapter._finished_load_reqs.discard(request.request_id)
+            adapter.requests_with_ready_chunks.discard(request.request_id)
         return finished
 
     def _resume_codec_after_segment(self, session: Request) -> None:
@@ -232,8 +218,9 @@ class EasyMagpieCodecScheduler(OmniGenerationScheduler):
         waiting_for_input = session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
         if session in self.waiting:
             self.waiting.remove_requests((session,))
-        if session in self.skipped_waiting:
-            self.skipped_waiting.remove_requests((session,))
+        if session in self.kv_holding_waiting:
+            self.kv_holding_waiting.remove_requests((session,))
+        self.deferred_waiting.discard(session)
         if waiting_for_input:
             self.num_waiting_for_streaming_input -= 1
 
@@ -247,16 +234,20 @@ class EasyMagpieCodecScheduler(OmniGenerationScheduler):
         # be re-admitted through the generation scheduler's ``scheduled_new``
         # path afterward. That path recreates the worker batch row, losing the
         # codec's recurrent cache even when ``num_computed_tokens`` is retained.
-        # Move resumable segment stops back to ``running`` after the base method
+        # Move resumable sessions with decoded frames back to ``running`` after the base method
         # has emitted the finish and removed them. Their next codec frames are
         # then scheduled as cached tokens against the same state pages.
         self._easymagpie_stopped_sessions = []
+        self._easymagpie_segment_requests = set()
         try:
             outputs = super().update_from_output(scheduler_output, model_runner_output)
+            for request_id in self._easymagpie_segment_requests:
+                _set_segment_finished(outputs, request_id, True)
             for session in self._easymagpie_stopped_sessions:
                 self._resume_codec_after_segment(session)
         finally:
             self._easymagpie_stopped_sessions = None
+            self._easymagpie_segment_requests = None
         return outputs
 
     def schedule(self, *args, **kwargs):

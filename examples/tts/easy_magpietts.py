@@ -1,4 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -69,6 +70,9 @@ def main(cfg):
         model.restore_from_pretrained_checkpoint(cfg.pretrained_model)
 
     model.maybe_init_from_pretrained_checkpoint(cfg=cfg)
+
+    if mode == 'onlinepo_train' and trainer.ckpt_path is None:
+        trainer.validate(model)
 
     if mode in _TRAIN_MODES:
         trainer.fit(model)
