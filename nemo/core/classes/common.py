@@ -1,4 +1,5 @@
-# Copyright (c) 2020, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2020, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -67,6 +68,8 @@ ALLOWED_TARGET_PREFIXES = [
     "torch.nn.",
     "torch.distributed.fsdp.",
     "torch.optim.",
+    "flashoptim.",
+    "transformer_engine.pytorch.optimizers.fused_adam.FusedAdam",
     "torch.utils.data.",
     "torchmetrics.",
     "lightning.pytorch.callbacks.",
@@ -75,6 +78,7 @@ ALLOWED_TARGET_PREFIXES = [
     "lightning.pytorch.accelerators.",
     "omegaconf.",
     "megatron.",
+    "nemo_automodel.components.",
 ]
 
 ALLOWED_CALLABLE_PREFIXES = [
@@ -104,6 +108,7 @@ ALLOWED_CLASS_PREFIXES_WITH_OPTIONAL_DEPENDENCIES = [
 
 ALLOWED_EXACT_CLASS_TARGETS = {
     "nemo_text_processing.text_normalization.normalize.Normalizer",
+    "transformer_engine.pytorch.optimizers.fused_adam.FusedAdam",
 }
 
 ALLOWED_LEGACY_FALLBACK_TARGETS = {
@@ -164,6 +169,9 @@ def _is_target_allowed(target: str) -> bool:
     if isinstance(obj, type):
         if target.startswith("nemo.core.config.") and is_dataclass(obj):
             return True
+        if target.startswith("nemo_automodel."):
+            # Allow only Automodel config dataclasses: they hold settings and run no code.
+            return is_dataclass(obj)
 
         from nemo.core.classes.modelPT import ModelPT
 
@@ -191,9 +199,17 @@ def _is_target_allowed(target: str) -> bool:
         except TypeError:
             return False
 
-        if target.startswith("torch.optim."):
+        if target.startswith(("torch.optim.", "flashoptim.")):
             try:
                 return issubclass(obj, torch.optim.Optimizer)
+            except TypeError:
+                return False
+
+        # NeMo's own optimizers (e.g. Muon); other nemo.core.optim targets (LR schedulers) take the checks below.
+        if target.startswith("nemo.core.optim."):
+            try:
+                if issubclass(obj, torch.optim.Optimizer):
+                    return True
             except TypeError:
                 return False
 
@@ -268,6 +284,14 @@ def _is_target_allowed(target: str) -> bool:
                 from torch.optim.lr_scheduler import _LRScheduler
 
                 return issubclass(obj, _LRScheduler)
+            except (ImportError, TypeError):
+                return False
+
+        if target == "nemo.collections.speechlm2.parts.lr_only_resume.ScaleRestoredLearningRate":
+            try:
+                from lightning.pytorch.callbacks import Callback
+
+                return issubclass(obj, Callback)
             except (ImportError, TypeError):
                 return False
 

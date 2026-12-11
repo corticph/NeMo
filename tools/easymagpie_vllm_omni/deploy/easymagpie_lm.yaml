@@ -25,9 +25,8 @@ stages:
     max_model_len: 4096
     devices: "0"
     mamba_ssm_cache_dtype: float32
-    skip_tokenizer_init: true
-    engine_extras:
-      worker_cls: easymagpie_vllm_omni.runner.EasyMagpieGPUARWorker
+    # vLLM multimodal profiling uses the tokenizer to locate expanded audio placeholders.
+    skip_tokenizer_init: false
     default_sampling_params:
       temperature: 0.0
       detokenize: false

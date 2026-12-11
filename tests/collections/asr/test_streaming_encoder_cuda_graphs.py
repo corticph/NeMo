@@ -1,4 +1,5 @@
-# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -87,6 +88,7 @@ def assert_stream_outputs_equal(reference, candidate):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graphs require a CUDA device")
+@pytest.mark.gpu
 class TestStreamingEncoderCudaGraphsGPU:
     @pytest.mark.unit
     @pytest.mark.parametrize("batch_size", [1, 4])

@@ -1,4 +1,5 @@
-# Copyright (c) 2022, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -17,6 +18,7 @@ import multiprocessing
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from omegaconf import OmegaConf
@@ -142,7 +144,6 @@ class TestTextToTextDataset:
         speakers_path,
         asr_tokenizer,
         tts_tokenizer,
-        tts_normalizer,
         set_multiprocessing_method,
     ):
         """
@@ -155,7 +156,7 @@ class TestTextToTextDataset:
             asr_use_start_end_token=False,
             tts_parser=tts_tokenizer,
             tts_text_pad_id=0,
-            tts_text_normalizer=tts_normalizer,
+            tts_text_normalizer=SimpleNamespace(normalize=pytest.fail),
             tts_text_normalizer_call_kwargs=dict(),
             tokenizer_workers=tokenizer_workers,
         )
@@ -191,7 +192,6 @@ class TestTextToTextDataset:
         speakers_path,
         asr_tokenizer,
         tts_tokenizer,
-        tts_normalizer,
         set_multiprocessing_method,
     ):
         """
@@ -204,7 +204,7 @@ class TestTextToTextDataset:
             asr_use_start_end_token=False,
             tts_parser=tts_tokenizer,
             tts_text_pad_id=0,
-            tts_text_normalizer=tts_normalizer,
+            tts_text_normalizer=SimpleNamespace(normalize=pytest.fail),
             tts_text_normalizer_call_kwargs=dict(),
             tokenizer_workers=tokenizer_workers,
         )
