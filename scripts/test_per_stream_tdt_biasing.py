@@ -103,9 +103,7 @@ def encode_audio(
         audio = load_audio(path)
         all_inputs.append(audio)
         all_lengths.append(torch.tensor(audio.shape[0], dtype=torch.int64))
-    input_batch = torch.nn.utils.rnn.pad_sequence(all_inputs, batch_first=True).to(
-        device=device, dtype=torch.float32
-    )
+    input_batch = torch.nn.utils.rnn.pad_sequence(all_inputs, batch_first=True).to(device=device, dtype=torch.float32)
     length_batch = torch.stack(all_lengths).to(device)
     with torch.no_grad(), torch.inference_mode():
         encoded, encoded_len = model(input_signal=input_batch, input_signal_length=length_batch)
@@ -155,9 +153,7 @@ def decode_with_beam(
             encoded_lengths=encoded_lengths,
             multi_biasing_ids=multi_biasing_ids,
         )[0]
-    texts = [
-        h.text if h.text is not None else tokenizer.ids_to_text(h.y_sequence.tolist()) for h in hyps
-    ]
+    texts = [h.text if h.text is not None else tokenizer.ids_to_text(h.y_sequence.tolist()) for h in hyps]
     return texts
 
 
@@ -366,10 +362,18 @@ def test_effectiveness(
     # Boosted: per-stream biasing with keyphrase phrases
     boosted_decoder = make_beam_decoder(model, beam_size=beam_size, enable_per_stream_biasing=True)
     multi_biasing_ids, biasing_requests = register_per_stream_biasing(
-        boosted_decoder, tokenizer, boosting_phrases, device, alpha=boosting_alpha,
+        boosted_decoder,
+        tokenizer,
+        boosting_phrases,
+        device,
+        alpha=boosting_alpha,
     )
     boosted_texts = decode_with_beam(
-        boosted_decoder, tokenizer, encoder_output, encoded_lengths, multi_biasing_ids,
+        boosted_decoder,
+        tokenizer,
+        encoder_output,
+        encoded_lengths,
+        multi_biasing_ids,
     )
     cleanup_biasing(boosted_decoder, biasing_requests)
 
@@ -453,10 +457,18 @@ def test_independence(
 
     batch_decoder = make_beam_decoder(model, beam_size=beam_size, enable_per_stream_biasing=True)
     multi_biasing_ids, biasing_requests = register_per_stream_biasing(
-        batch_decoder, tokenizer, [boost_a, boost_b], device, alpha=boosting_alpha,
+        batch_decoder,
+        tokenizer,
+        [boost_a, boost_b],
+        device,
+        alpha=boosting_alpha,
     )
     batch_texts = decode_with_beam(
-        batch_decoder, tokenizer, encoded_batch, encoded_batch_len, multi_biasing_ids,
+        batch_decoder,
+        tokenizer,
+        encoded_batch,
+        encoded_batch_len,
+        multi_biasing_ids,
     )
     cleanup_biasing(batch_decoder, biasing_requests)
 
@@ -476,7 +488,11 @@ def test_independence(
     encoded_a, encoded_a_len = encode_audio([ap_a], model, device)
     solo_decoder_a = make_beam_decoder(model, beam_size=beam_size, enable_per_stream_biasing=True)
     multi_ids_a, reqs_a = register_per_stream_biasing(
-        solo_decoder_a, tokenizer, [boost_a], device, alpha=boosting_alpha,
+        solo_decoder_a,
+        tokenizer,
+        [boost_a],
+        device,
+        alpha=boosting_alpha,
     )
     solo_a = decode_with_beam(solo_decoder_a, tokenizer, encoded_a, encoded_a_len, multi_ids_a)[0]
     cleanup_biasing(solo_decoder_a, reqs_a)
@@ -491,7 +507,11 @@ def test_independence(
     encoded_b, encoded_b_len = encode_audio([ap_b], model, device)
     solo_decoder_b = make_beam_decoder(model, beam_size=beam_size, enable_per_stream_biasing=True)
     multi_ids_b, reqs_b = register_per_stream_biasing(
-        solo_decoder_b, tokenizer, [boost_b], device, alpha=boosting_alpha,
+        solo_decoder_b,
+        tokenizer,
+        [boost_b],
+        device,
+        alpha=boosting_alpha,
     )
     solo_b = decode_with_beam(solo_decoder_b, tokenizer, encoded_b, encoded_b_len, multi_ids_b)[0]
     cleanup_biasing(solo_decoder_b, reqs_b)
@@ -523,10 +543,18 @@ def test_independence(
     wrong_phrase = "supercalifragilisticexpialidocious"
     cross_decoder = make_beam_decoder(model, beam_size=beam_size, enable_per_stream_biasing=True)
     multi_ids_cross, reqs_cross = register_per_stream_biasing(
-        cross_decoder, tokenizer, [wrong_phrase, boost_b], device, alpha=boosting_alpha,
+        cross_decoder,
+        tokenizer,
+        [wrong_phrase, boost_b],
+        device,
+        alpha=boosting_alpha,
     )
     cross_texts = decode_with_beam(
-        cross_decoder, tokenizer, encoded_batch, encoded_batch_len, multi_ids_cross,
+        cross_decoder,
+        tokenizer,
+        encoded_batch,
+        encoded_batch_len,
+        multi_ids_cross,
     )
     cleanup_biasing(cross_decoder, reqs_cross)
 
@@ -662,9 +690,7 @@ def benchmark_biasing(
 
     # Baseline: no biasing
     baseline_decoder = make_beam_decoder(model, beam_size=beam_size, enable_per_stream_biasing=False)
-    mean_base, std_base = time_decode(
-        baseline_decoder, tokenizer, encoder_output, encoded_lengths, None, warmup, runs
-    )
+    mean_base, std_base = time_decode(baseline_decoder, tokenizer, encoder_output, encoded_lengths, None, warmup, runs)
     rtfx_base = total_audio_s / mean_base
     results.append(BenchResult("baseline_no_biasing", mean_base, std_base, rtfx_base, total_audio_s))
     print(f"  Baseline (no biasing):")
@@ -675,7 +701,11 @@ def benchmark_biasing(
     # With per-stream biasing
     biased_decoder = make_beam_decoder(model, beam_size=beam_size, enable_per_stream_biasing=True)
     multi_biasing_ids, biasing_requests = register_per_stream_biasing(
-        biased_decoder, tokenizer, boosting_phrases, device, alpha=boosting_alpha,
+        biased_decoder,
+        tokenizer,
+        boosting_phrases,
+        device,
+        alpha=boosting_alpha,
     )
     mean_bias, std_bias = time_decode(
         biased_decoder, tokenizer, encoder_output, encoded_lengths, multi_biasing_ids, warmup, runs
@@ -692,11 +722,21 @@ def benchmark_biasing(
     # With per-stream biasing + word-level timestamps
     biased_decoder_ts = make_beam_decoder(model, beam_size=beam_size, enable_per_stream_biasing=True)
     multi_biasing_ids_ts, biasing_requests_ts = register_per_stream_biasing(
-        biased_decoder_ts, tokenizer, boosting_phrases, device, alpha=boosting_alpha,
+        biased_decoder_ts,
+        tokenizer,
+        boosting_phrases,
+        device,
+        alpha=boosting_alpha,
     )
     mean_ts, std_ts = time_decode(
-        biased_decoder_ts, tokenizer, encoder_output, encoded_lengths, multi_biasing_ids_ts,
-        warmup, runs, model=model,
+        biased_decoder_ts,
+        tokenizer,
+        encoder_output,
+        encoded_lengths,
+        multi_biasing_ids_ts,
+        warmup,
+        runs,
+        model=model,
     )
     rtfx_ts = total_audio_s / mean_ts
     results.append(BenchResult("biasing_with_timestamps", mean_ts, std_ts, rtfx_ts, total_audio_s))
@@ -782,8 +822,9 @@ def main():
 
     # Verify the beam decoder can be created with per-stream biasing
     test_decoder = make_beam_decoder(model, beam_size=args.beam_size, enable_per_stream_biasing=True)
-    assert test_decoder.decoding_computer.biasing_multi_model is not None, \
-        "biasing_multi_model is None — per-stream biasing not wired"
+    assert (
+        test_decoder.decoding_computer.biasing_multi_model is not None
+    ), "biasing_multi_model is None — per-stream biasing not wired"
     print(f"  biasing_multi_model: {test_decoder.decoding_computer.biasing_multi_model}")
     print()
 
@@ -814,14 +855,26 @@ def main():
     all_results: list[TestResult] = []
 
     all_results.extend(
-        test_effectiveness(model, audio_paths, references, boosting_phrases, device,
-                           boosting_alpha=args.boosting_alpha,
-                           beam_size=args.beam_size)
+        test_effectiveness(
+            model,
+            audio_paths,
+            references,
+            boosting_phrases,
+            device,
+            boosting_alpha=args.boosting_alpha,
+            beam_size=args.beam_size,
+        )
     )
     all_results.extend(
-        test_independence(model, audio_paths, references, boosting_phrases, device,
-                          boosting_alpha=args.boosting_alpha,
-                          beam_size=args.beam_size)
+        test_independence(
+            model,
+            audio_paths,
+            references,
+            boosting_phrases,
+            device,
+            boosting_alpha=args.boosting_alpha,
+            beam_size=args.beam_size,
+        )
     )
 
     # Word-level timestamps
@@ -833,17 +886,28 @@ def main():
         # Baseline timestamps
         baseline_decoder = make_beam_decoder(model, beam_size=args.beam_size, enable_per_stream_biasing=False)
         base_hyps = decode_with_beam_hypotheses(
-            baseline_decoder, tokenizer, encoder_output, encoded_lengths,
+            baseline_decoder,
+            tokenizer,
+            encoder_output,
+            encoded_lengths,
         )
         base_hyps = compute_word_timestamps(model, base_hyps)
 
         # Boosted timestamps
         boosted_decoder = make_beam_decoder(model, beam_size=args.beam_size, enable_per_stream_biasing=True)
         multi_biasing_ids, biasing_requests = register_per_stream_biasing(
-            boosted_decoder, tokenizer, boosting_phrases, device, alpha=args.boosting_alpha,
+            boosted_decoder,
+            tokenizer,
+            boosting_phrases,
+            device,
+            alpha=args.boosting_alpha,
         )
         boost_hyps = decode_with_beam_hypotheses(
-            boosted_decoder, tokenizer, encoder_output, encoded_lengths, multi_biasing_ids,
+            boosted_decoder,
+            tokenizer,
+            encoder_output,
+            encoded_lengths,
+            multi_biasing_ids,
         )
         boost_hyps = compute_word_timestamps(model, boost_hyps)
         cleanup_biasing(boosted_decoder, biasing_requests)
@@ -860,7 +924,10 @@ def main():
     # Benchmark
     if args.benchmark:
         bench_results = benchmark_biasing(
-            model, audio_paths, boosting_phrases, device,
+            model,
+            audio_paths,
+            boosting_phrases,
+            device,
             boosting_alpha=args.boosting_alpha,
             beam_size=args.beam_size,
             warmup=args.warmup,

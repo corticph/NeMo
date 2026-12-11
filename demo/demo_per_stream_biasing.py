@@ -82,8 +82,15 @@ def encode_audio(model, input_signal, input_signal_length):
     return encoded, encoded_len
 
 
-def decode_with_beam(model, encoder_output, encoded_lengths, beam_size, multi_biasing_ids=None,
-                     enable_per_stream_biasing=False, allow_cuda_graphs=False):
+def decode_with_beam(
+    model,
+    encoder_output,
+    encoded_lengths,
+    beam_size,
+    multi_biasing_ids=None,
+    enable_per_stream_biasing=False,
+    allow_cuda_graphs=False,
+):
     model_cfg = model.to_config_dict()
     durations = list(model_cfg["model_defaults"]["tdt_durations"])
     vocab_size = model.tokenizer.vocab_size
@@ -186,9 +193,7 @@ def compute_wers(references, hypotheses, key_terms=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="TDT beam search per-stream word boosting demo using RadAI dataset"
-    )
+    parser = argparse.ArgumentParser(description="TDT beam search per-stream word boosting demo using RadAI dataset")
     parser.add_argument("--model", default=TDT_MODEL, help="Pretrained TDT model name")
     parser.add_argument("--num-samples", type=int, default=4, help="Number of RadAI samples to use in the batch")
     parser.add_argument("--beam-size", type=int, default=4)
@@ -234,12 +239,13 @@ def main():
     print("RUN 1: Beam search (malsd_batch) WITHOUT boosting")
     print("=" * 100)
     baseline_texts = decode_with_beam(
-        model, encoder_output, encoded_lengths, beam_size=args.beam_size,
+        model,
+        encoder_output,
+        encoded_lengths,
+        beam_size=args.beam_size,
         allow_cuda_graphs=args.cuda_graphs,
     )
-    baseline_wers, baseline_agg_wer, baseline_ktr = compute_wers(
-        references, baseline_texts, key_terms=all_key_terms
-    )
+    baseline_wers, baseline_agg_wer, baseline_ktr = compute_wers(references, baseline_texts, key_terms=all_key_terms)
     for i, text in enumerate(baseline_texts):
         print(f"  [{i}] WER={baseline_wers[i]:.3f}")
         print(f"      ref:   {references[i][:120]}")
@@ -275,7 +281,11 @@ def main():
     )
 
     multi_biasing_ids, biasing_requests = register_per_stream_biasing(
-        decoder_ps, tokenizer, per_stream_phrases, device, alpha=args.alpha,
+        decoder_ps,
+        tokenizer,
+        per_stream_phrases,
+        device,
+        alpha=args.alpha,
     )
 
     print(f"\nmulti_biasing_ids tensor: {multi_biasing_ids.tolist()}")
@@ -287,11 +297,11 @@ def main():
             encoded_lengths=encoded_lengths,
             multi_biasing_ids=multi_biasing_ids,
         )[0]
-    boosted_texts = [h.text if h.text is not None else model.tokenizer.ids_to_text(h.y_sequence.tolist()) for h in boosted_hyps]
+    boosted_texts = [
+        h.text if h.text is not None else model.tokenizer.ids_to_text(h.y_sequence.tolist()) for h in boosted_hyps
+    ]
 
-    boosted_wers, boosted_agg_wer, boosted_ktr = compute_wers(
-        references, boosted_texts, key_terms=all_key_terms
-    )
+    boosted_wers, boosted_agg_wer, boosted_ktr = compute_wers(references, boosted_texts, key_terms=all_key_terms)
     for i, text in enumerate(boosted_texts):
         print(f"  [{i}] WER={boosted_wers[i]:.3f}")
         print(f"      ref:   {references[i][:120]}")

@@ -56,25 +56,110 @@ from nemo.collections.asr.parts.context_biasing.boosting_graph_batched import (
 
 
 MEDICAL_WORDS = [
-    "myocardial", "pulmonary", "hepatic", "renal", "cerebral", "abdominal",
-    "thoracic", "cervical", "lumbar", "sacral", "pericardial", "pleural",
-    "peritoneal", "meningeal", "mucosal", "epithelial", "endothelial",
-    "endocardial", "myocardium", "pericardium", "pleura", "peritoneum",
-    "infarction", "edema", "ischemia", "hemorrhage", "thrombosis", "embolism",
-    "necrosis", "fibrosis", "atrophy", "hypertrophy", "inflammation",
-    "infection", "obstruction", "perforation", "rupture", "tear", "lesion",
-    "mass", "acute", "chronic", "bilateral", "severe", "mild", "recurrent",
-    "progressive", "localized", "diffuse", "systemic", "anterior", "posterior",
-    "superior", "inferior", "medial", "lateral", "proximal", "distal",
-    "resection", "transplantation", "bypass", "catheterization", "endoscopy",
-    "angioplasty", "ablation", "biopsy", "aspiration", "incision", "drainage",
-    "intubation", "ventilation", "perfusion", "ligation", "anastomosis",
-    "heparin", "warfarin", "metformin", "lisinopril", "atorvastatin",
-    "amoxicillin", "furosemide", "albuterol", "ibuprofen", "morphine",
-    "dopamine", "epinephrine", "norepinephrine", "nitroglycerin", "fentanyl",
-    "pneumonia", "sepsis", "meningitis", "appendicitis", "peritonitis",
-    "colitis", "pancreatitis", "hepatitis", "nephritis", "dermatitis",
-    "bronchitis", "endocarditis", "osteomyelitis", "arthritis", "encephalitis",
+    "myocardial",
+    "pulmonary",
+    "hepatic",
+    "renal",
+    "cerebral",
+    "abdominal",
+    "thoracic",
+    "cervical",
+    "lumbar",
+    "sacral",
+    "pericardial",
+    "pleural",
+    "peritoneal",
+    "meningeal",
+    "mucosal",
+    "epithelial",
+    "endothelial",
+    "endocardial",
+    "myocardium",
+    "pericardium",
+    "pleura",
+    "peritoneum",
+    "infarction",
+    "edema",
+    "ischemia",
+    "hemorrhage",
+    "thrombosis",
+    "embolism",
+    "necrosis",
+    "fibrosis",
+    "atrophy",
+    "hypertrophy",
+    "inflammation",
+    "infection",
+    "obstruction",
+    "perforation",
+    "rupture",
+    "tear",
+    "lesion",
+    "mass",
+    "acute",
+    "chronic",
+    "bilateral",
+    "severe",
+    "mild",
+    "recurrent",
+    "progressive",
+    "localized",
+    "diffuse",
+    "systemic",
+    "anterior",
+    "posterior",
+    "superior",
+    "inferior",
+    "medial",
+    "lateral",
+    "proximal",
+    "distal",
+    "resection",
+    "transplantation",
+    "bypass",
+    "catheterization",
+    "endoscopy",
+    "angioplasty",
+    "ablation",
+    "biopsy",
+    "aspiration",
+    "incision",
+    "drainage",
+    "intubation",
+    "ventilation",
+    "perfusion",
+    "ligation",
+    "anastomosis",
+    "heparin",
+    "warfarin",
+    "metformin",
+    "lisinopril",
+    "atorvastatin",
+    "amoxicillin",
+    "furosemide",
+    "albuterol",
+    "ibuprofen",
+    "morphine",
+    "dopamine",
+    "epinephrine",
+    "norepinephrine",
+    "nitroglycerin",
+    "fentanyl",
+    "pneumonia",
+    "sepsis",
+    "meningitis",
+    "appendicitis",
+    "peritonitis",
+    "colitis",
+    "pancreatitis",
+    "hepatitis",
+    "nephritis",
+    "dermatitis",
+    "bronchitis",
+    "endocarditis",
+    "osteomyelitis",
+    "arthritis",
+    "encephalitis",
 ]
 
 
@@ -206,8 +291,7 @@ def print_results_table(
     print()
 
     header = (
-        f"{'Terms':>6}  {'Stage':<22}  {'Min':>10}  {'Median':>10}  "
-        f"{'P95':>10}  {'Max':>10}  {'Trie stats':<24}"
+        f"{'Terms':>6}  {'Stage':<22}  {'Min':>10}  {'Median':>10}  " f"{'P95':>10}  {'Max':>10}  {'Trie stats':<24}"
     )
     print(header)
     print("-" * len(header))
@@ -294,10 +378,17 @@ def main():
 
         print(f"  [{n_terms} terms] Benchmarking from_config (trie compilation)...")
         fc_times, num_states, num_arcs = benchmark_from_config(
-            phrases, tokenizer, iterations=args.iterations, warmup=args.warmup,
+            phrases,
+            tokenizer,
+            iterations=args.iterations,
+            warmup=args.warmup,
         )
         fc_result = BenchResult(
-            num_terms=n_terms, stage="from_config", times=fc_times, num_states=num_states, num_arcs=num_arcs,
+            num_terms=n_terms,
+            stage="from_config",
+            times=fc_times,
+            num_states=num_states,
+            num_arcs=num_arcs,
         )
         all_results.append(fc_result)
 
@@ -314,8 +405,13 @@ def main():
 
         print(f"  [{n_terms} terms] Benchmarking add_to_multi_model (full production path)...")
         am_times = benchmark_add_to_multi_model(
-            phrases, tokenizer, device, vocab_size, alpha=args.alpha,
-            iterations=args.iterations, warmup=args.warmup,
+            phrases,
+            tokenizer,
+            device,
+            vocab_size,
+            alpha=args.alpha,
+            iterations=args.iterations,
+            warmup=args.warmup,
         )
         am_result = BenchResult(num_terms=n_terms, stage="add_to_multi_model", times=am_times)
         all_results.append(am_result)
@@ -335,7 +431,12 @@ def main():
         print()
 
     print_results_table(
-        all_results, args.model, device, args.iterations, args.warmup, args.seed,
+        all_results,
+        args.model,
+        device,
+        args.iterations,
+        args.warmup,
+        args.seed,
     )
 
 

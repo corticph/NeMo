@@ -118,6 +118,8 @@ Two runs on a 10 GB A100 MIG with 30s padded LibriSpeech audio:
 
 4. **Max batch size shrinks with more tries** — 10 tries allows batch=24; 400 tries allows batch=16. This is the memory-throughput tradeoff, but it is **not realizable in production** since batch is capped at 8 regardless.
 
+> **Correction (2026-12-10, SR-3720 follow-up):** the ~4% delta in observation 2 is **not run-to-run variance**. A controlled A/B on the production endpoint (triton-model-repository, `FINDING_per_stream_biasing_decode_overhead.md`; 3 repeats per arm, medians, p50 spread ±3 ms) shows that *enabling per-stream biasing* costs a constant per-decode-step fusion advance even when no tries are registered: +0.54 ms per audio-second here (2897 → 3027 ms at batch 8, 30s) vs +0.41–0.42 ms per audio-second end-to-end on a full A100 (−6% to −9% decode throughput). The flat 10→400→800 pattern shows the cost of *registered tries* is zero — the cost is flat, not zero. The structural cost of *enabling* biasing sat in the baseline of every decode-performance row (the 0-sessions row also ran the biasing-attached decoder with −1 ids, `benchmark_sticky_sessions.py:565-570`), so this Run 0 vs Run 1/2 comparison was the only place it was visible, and it was dismissed.
+
 **Why the batch=8 cap is the binding constraint:**
 
 At batch=8 with 30s audio, RTFx=89.5x on A100 (no-biasing baseline). This means each MIG can sustain ~90 concurrent realtime streams. Per H100 (7 MIGs): ~630 on A100, scaling to ~1,000 on the production H100 (~40% faster). This matches the observed production load test limit of ~1,000 concurrent sessions **without any biasing** — the limit is the GPU's baseline encode+decode throughput at batch=8, not memory or biasing overhead.
@@ -219,6 +221,8 @@ The MIG has room for one of these profiles, not all at once.
 6. **Variable trie sizes work seamlessly.** Memory scales with total arcs regardless of per-trie uniformity.
 
 7. **Baseline GPU throughput (not memory) is the production bottleneck.** Production caps `max_batch_size: 8` (Triton config). At batch=8, RTFx=89.5x on A100 (no-biasing baseline) → ~630 streams/H100 → ~1,000 on the ~40% faster H100. This matches the observed load test limit of ~1,000 sessions **without any biasing**. Biasing adds zero throughput cost at batch=8 (RTFx flat from 0 to 800 tries) — the system is throughput-bound, not memory-bound. See [Scaled Batch Throughput](#scaled-batch-throughput-10-gb-mig-30s-audio) for details.
+
+8. **Correction (2026-12-10):** "zero throughput cost" refers to the *marginal* cost of registered tries only. *Enabling* per-stream biasing itself costs a constant per-decode-step fusion advance with -1 ids: +4.5% pipeline time at batch 8 here, -6% to -9% decode throughput on the production endpoint. See the correction under [Scaled Batch Throughput](#scaled-batch-throughput-10-gb-mig-30s-audio) and `triton-model-repository/FINDING_per_stream_biasing_decode_overhead.md`.
 
 ## Batch-1 Regression Test and Kernel Fix
 

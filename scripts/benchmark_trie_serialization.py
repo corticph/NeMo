@@ -66,25 +66,110 @@ from nemo.collections.asr.parts.context_biasing.boosting_graph_batched import (
 
 
 MEDICAL_WORDS = [
-    "myocardial", "pulmonary", "hepatic", "renal", "cerebral", "abdominal",
-    "thoracic", "cervical", "lumbar", "sacral", "pericardial", "pleural",
-    "peritoneal", "meningeal", "mucosal", "epithelial", "endothelial",
-    "endocardial", "myocardium", "pericardium", "pleura", "peritoneum",
-    "infarction", "edema", "ischemia", "hemorrhage", "thrombosis", "embolism",
-    "necrosis", "fibrosis", "atrophy", "hypertrophy", "inflammation",
-    "infection", "obstruction", "perforation", "rupture", "tear", "lesion",
-    "mass", "acute", "chronic", "bilateral", "severe", "mild", "recurrent",
-    "progressive", "localized", "diffuse", "systemic", "anterior", "posterior",
-    "superior", "inferior", "medial", "lateral", "proximal", "distal",
-    "resection", "transplantation", "bypass", "catheterization", "endoscopy",
-    "angioplasty", "ablation", "biopsy", "aspiration", "incision", "drainage",
-    "intubation", "ventilation", "perfusion", "ligation", "anastomosis",
-    "heparin", "warfarin", "metformin", "lisinopril", "atorvastatin",
-    "amoxicillin", "furosemide", "albuterol", "ibuprofen", "morphine",
-    "dopamine", "epinephrine", "norepinephrine", "nitroglycerin", "fentanyl",
-    "pneumonia", "sepsis", "meningitis", "appendicitis", "peritonitis",
-    "colitis", "pancreatitis", "hepatitis", "nephritis", "dermatitis",
-    "bronchitis", "endocarditis", "osteomyelitis", "arthritis", "encephalitis",
+    "myocardial",
+    "pulmonary",
+    "hepatic",
+    "renal",
+    "cerebral",
+    "abdominal",
+    "thoracic",
+    "cervical",
+    "lumbar",
+    "sacral",
+    "pericardial",
+    "pleural",
+    "peritoneal",
+    "meningeal",
+    "mucosal",
+    "epithelial",
+    "endothelial",
+    "endocardial",
+    "myocardium",
+    "pericardium",
+    "pleura",
+    "peritoneum",
+    "infarction",
+    "edema",
+    "ischemia",
+    "hemorrhage",
+    "thrombosis",
+    "embolism",
+    "necrosis",
+    "fibrosis",
+    "atrophy",
+    "hypertrophy",
+    "inflammation",
+    "infection",
+    "obstruction",
+    "perforation",
+    "rupture",
+    "tear",
+    "lesion",
+    "mass",
+    "acute",
+    "chronic",
+    "bilateral",
+    "severe",
+    "mild",
+    "recurrent",
+    "progressive",
+    "localized",
+    "diffuse",
+    "systemic",
+    "anterior",
+    "posterior",
+    "superior",
+    "inferior",
+    "medial",
+    "lateral",
+    "proximal",
+    "distal",
+    "resection",
+    "transplantation",
+    "bypass",
+    "catheterization",
+    "endoscopy",
+    "angioplasty",
+    "ablation",
+    "biopsy",
+    "aspiration",
+    "incision",
+    "drainage",
+    "intubation",
+    "ventilation",
+    "perfusion",
+    "ligation",
+    "anastomosis",
+    "heparin",
+    "warfarin",
+    "metformin",
+    "lisinopril",
+    "atorvastatin",
+    "amoxicillin",
+    "furosemide",
+    "albuterol",
+    "ibuprofen",
+    "morphine",
+    "dopamine",
+    "epinephrine",
+    "norepinephrine",
+    "nitroglycerin",
+    "fentanyl",
+    "pneumonia",
+    "sepsis",
+    "meningitis",
+    "appendicitis",
+    "peritonitis",
+    "colitis",
+    "pancreatitis",
+    "hepatitis",
+    "nephritis",
+    "dermatitis",
+    "bronchitis",
+    "endocarditis",
+    "osteomyelitis",
+    "arthritis",
+    "encephalitis",
 ]
 
 
@@ -306,11 +391,21 @@ def benchmark_deserialize_direct(serialized, device, vocab_size, alpha, iteratio
         biasing_multi_model.all_from_states.data[arcs_start : arcs_start + num_arcs].copy_(payload["from_states"])
         biasing_multi_model.all_to_states.data[arcs_start : arcs_start + num_arcs].copy_(payload["to_states"])
         biasing_multi_model.all_ilabels.data[arcs_start : arcs_start + num_arcs].copy_(payload["ilabels"])
-        biasing_multi_model.all_start_end_arcs.data[states_start : states_start + num_states].copy_(payload["start_end_arcs"])
-        biasing_multi_model.all_state_order.data[states_start : states_start + num_states].copy_(payload["state_order"])
-        biasing_multi_model.all_backoff_to_states.data[states_start : states_start + num_states].copy_(payload["backoff_to_states"])
-        biasing_multi_model.all_backoff_weights.data[states_start : states_start + num_states].copy_(payload["backoff_weights"])
-        biasing_multi_model.all_final_weights.data[states_start : states_start + num_states].copy_(payload["final_weights"])
+        biasing_multi_model.all_start_end_arcs.data[states_start : states_start + num_states].copy_(
+            payload["start_end_arcs"]
+        )
+        biasing_multi_model.all_state_order.data[states_start : states_start + num_states].copy_(
+            payload["state_order"]
+        )
+        biasing_multi_model.all_backoff_to_states.data[states_start : states_start + num_states].copy_(
+            payload["backoff_to_states"]
+        )
+        biasing_multi_model.all_backoff_weights.data[states_start : states_start + num_states].copy_(
+            payload["backoff_weights"]
+        )
+        biasing_multi_model.all_final_weights.data[states_start : states_start + num_states].copy_(
+            payload["final_weights"]
+        )
 
         biasing_multi_model.num_states_total += num_states
         biasing_multi_model.num_arcs_extended_total += num_arcs_extended
@@ -375,11 +470,19 @@ def verify_correctness_direct(
     biasing_multi_model.all_from_states.data[arcs_start : arcs_start + num_arcs].copy_(payload["from_states"])
     biasing_multi_model.all_to_states.data[arcs_start : arcs_start + num_arcs].copy_(payload["to_states"])
     biasing_multi_model.all_ilabels.data[arcs_start : arcs_start + num_arcs].copy_(payload["ilabels"])
-    biasing_multi_model.all_start_end_arcs.data[states_start : states_start + num_states].copy_(payload["start_end_arcs"])
+    biasing_multi_model.all_start_end_arcs.data[states_start : states_start + num_states].copy_(
+        payload["start_end_arcs"]
+    )
     biasing_multi_model.all_state_order.data[states_start : states_start + num_states].copy_(payload["state_order"])
-    biasing_multi_model.all_backoff_to_states.data[states_start : states_start + num_states].copy_(payload["backoff_to_states"])
-    biasing_multi_model.all_backoff_weights.data[states_start : states_start + num_states].copy_(payload["backoff_weights"])
-    biasing_multi_model.all_final_weights.data[states_start : states_start + num_states].copy_(payload["final_weights"])
+    biasing_multi_model.all_backoff_to_states.data[states_start : states_start + num_states].copy_(
+        payload["backoff_to_states"]
+    )
+    biasing_multi_model.all_backoff_weights.data[states_start : states_start + num_states].copy_(
+        payload["backoff_weights"]
+    )
+    biasing_multi_model.all_final_weights.data[states_start : states_start + num_states].copy_(
+        payload["final_weights"]
+    )
 
     biasing_multi_model.num_states_total += num_states
     biasing_multi_model.num_arcs_extended_total += num_arcs_extended
@@ -477,8 +580,7 @@ def print_results_table(
 
     for r in results:
         build_med = statistics.median(r.build.times) if r.build.times else 0.0
-        print(f"  Terms: {r.num_terms}  (build median: {format_duration(build_med)}, "
-              f"trie: {r.build.extra})")
+        print(f"  Terms: {r.num_terms}  (build median: {format_duration(build_med)}, " f"trie: {r.build.extra})")
         print()
 
         header = (
@@ -513,12 +615,16 @@ def print_results_table(
         print_stage(r.register, build_med)
 
         rt_sd_med = (
-            statistics.median(r.ser_sd.times) + statistics.median(r.deser_sd.times) + statistics.median(r.register.times)
+            statistics.median(r.ser_sd.times)
+            + statistics.median(r.deser_sd.times)
+            + statistics.median(r.register.times)
             if r.ser_sd.times and r.deser_sd.times and r.register.times
             else 0.0
         )
         rt_nemo_med = (
-            statistics.median(r.ser_nemo.times) + statistics.median(r.deser_nemo.times) + statistics.median(r.register.times)
+            statistics.median(r.ser_nemo.times)
+            + statistics.median(r.deser_nemo.times)
+            + statistics.median(r.register.times)
             if r.ser_nemo.times and r.deser_nemo.times and r.register.times
             else 0.0
         )
@@ -529,12 +635,24 @@ def print_results_table(
         )
 
         print()
-        print(f"    Round-trip (state_dict):   {format_duration(rt_sd_med):>10}  "
-              f"({rt_sd_med / build_med:>6.3f}x of build)" if build_med > 0 else "")
-        print(f"    Round-trip (.nemo):        {format_duration(rt_nemo_med):>10}  "
-              f"({rt_nemo_med / build_med:>6.3f}x of build)" if build_med > 0 else "")
-        print(f"    Round-trip (direct):       {format_duration(rt_direct_med):>10}  "
-              f"({rt_direct_med / build_med:>6.3f}x of build)" if build_med > 0 else "")
+        print(
+            f"    Round-trip (state_dict):   {format_duration(rt_sd_med):>10}  "
+            f"({rt_sd_med / build_med:>6.3f}x of build)"
+            if build_med > 0
+            else ""
+        )
+        print(
+            f"    Round-trip (.nemo):        {format_duration(rt_nemo_med):>10}  "
+            f"({rt_nemo_med / build_med:>6.3f}x of build)"
+            if build_med > 0
+            else ""
+        )
+        print(
+            f"    Round-trip (direct):       {format_duration(rt_direct_med):>10}  "
+            f"({rt_direct_med / build_med:>6.3f}x of build)"
+            if build_med > 0
+            else ""
+        )
         print()
         print(f"    Correctness (state_dict):  {r.correctness_sd}")
         print(f"    Correctness (.nemo):       {r.correctness_nemo}")
@@ -548,16 +666,23 @@ def print_results_table(
     for r in results:
         build_med = statistics.median(r.build.times) if r.build.times else 0.0
         rt_sd = (
-            statistics.median(r.ser_sd.times) + statistics.median(r.deser_sd.times) + statistics.median(r.register.times)
-            if r.ser_sd.times and r.deser_sd.times and r.register.times else 0.0
+            statistics.median(r.ser_sd.times)
+            + statistics.median(r.deser_sd.times)
+            + statistics.median(r.register.times)
+            if r.ser_sd.times and r.deser_sd.times and r.register.times
+            else 0.0
         )
         rt_nemo = (
-            statistics.median(r.ser_nemo.times) + statistics.median(r.deser_nemo.times) + statistics.median(r.register.times)
-            if r.ser_nemo.times and r.deser_nemo.times and r.register.times else 0.0
+            statistics.median(r.ser_nemo.times)
+            + statistics.median(r.deser_nemo.times)
+            + statistics.median(r.register.times)
+            if r.ser_nemo.times and r.deser_nemo.times and r.register.times
+            else 0.0
         )
         rt_direct = (
             statistics.median(r.ser_direct.times) + statistics.median(r.deser_direct.times)
-            if r.ser_direct.times and r.deser_direct.times else 0.0
+            if r.ser_direct.times and r.deser_direct.times
+            else 0.0
         )
         ratio_sd = rt_sd / build_med if build_med > 0 else 0.0
         ratio_nemo = rt_nemo / build_med if build_med > 0 else 0.0
@@ -623,7 +748,8 @@ def main():
             print(f"  Benchmarking build (from_config)...")
             build_times, built_model = benchmark_build(phrases, tokenizer, args.iterations, args.warmup)
             result.build = StageResult(
-                name="build (from_config)", times=build_times,
+                name="build (from_config)",
+                times=build_times,
                 extra=f"{built_model.num_states:,} st, {built_model.num_arcs:,} arcs",
             )
             build_med = statistics.median(build_times)
@@ -632,29 +758,44 @@ def main():
             # 2. Serialize (state_dict)
             print(f"  Benchmarking serialize (state_dict)...")
             ser_sd_times, ser_sd_bytes, metadata = benchmark_serialize_state_dict(
-                built_model, args.iterations, args.warmup,
+                built_model,
+                args.iterations,
+                args.warmup,
             )
             result.ser_sd = StageResult(
-                name="serialize (state_dict)", times=ser_sd_times, size_bytes=len(ser_sd_bytes),
+                name="serialize (state_dict)",
+                times=ser_sd_times,
+                size_bytes=len(ser_sd_bytes),
             )
-            print(f"    median: {format_duration(statistics.median(ser_sd_times))}, "
-                  f"size: {format_size(len(ser_sd_bytes))}")
+            print(
+                f"    median: {format_duration(statistics.median(ser_sd_times))}, "
+                f"size: {format_size(len(ser_sd_bytes))}"
+            )
 
             # 3. Serialize (.nemo)
             print(f"  Benchmarking serialize (.nemo)...")
             ser_nemo_times, nemo_size = benchmark_serialize_nemo(
-                built_model, args.iterations, args.warmup, tmpdir,
+                built_model,
+                args.iterations,
+                args.warmup,
+                tmpdir,
             )
             result.ser_nemo = StageResult(
-                name="serialize (.nemo)", times=ser_nemo_times, size_bytes=nemo_size,
+                name="serialize (.nemo)",
+                times=ser_nemo_times,
+                size_bytes=nemo_size,
             )
-            print(f"    median: {format_duration(statistics.median(ser_nemo_times))}, "
-                  f"size: {format_size(nemo_size)}")
+            print(
+                f"    median: {format_duration(statistics.median(ser_nemo_times))}, " f"size: {format_size(nemo_size)}"
+            )
 
             # 4. Deserialize (state_dict)
             print(f"  Benchmarking deserialize (state_dict)...")
             deser_sd_times = benchmark_deserialize_state_dict(
-                ser_sd_bytes, metadata, args.iterations, args.warmup,
+                ser_sd_bytes,
+                metadata,
+                args.iterations,
+                args.warmup,
             )
             result.deser_sd = StageResult(name="deserialize (state_dict)", times=deser_sd_times)
             print(f"    median: {format_duration(statistics.median(deser_sd_times))}")
@@ -663,7 +804,10 @@ def main():
             nemo_path = os.path.join(tmpdir, "trie.nemo")
             print(f"  Benchmarking deserialize (.nemo)...")
             deser_nemo_times = benchmark_deserialize_nemo(
-                nemo_path, vocab_size, args.iterations, args.warmup,
+                nemo_path,
+                vocab_size,
+                args.iterations,
+                args.warmup,
             )
             result.deser_nemo = StageResult(name="deserialize (.nemo)", times=deser_nemo_times)
             print(f"    median: {format_duration(statistics.median(deser_nemo_times))}")
@@ -671,21 +815,30 @@ def main():
             # 6. Serialize (direct)
             print(f"  Benchmarking serialize (direct)...")
             ser_direct_times, ser_direct_bytes = benchmark_serialize_direct(
-                built_model, alpha=args.alpha,
-                iterations=args.iterations, warmup=args.warmup,
+                built_model,
+                alpha=args.alpha,
+                iterations=args.iterations,
+                warmup=args.warmup,
             )
             result.ser_direct = StageResult(
-                name="serialize (direct)", times=ser_direct_times, size_bytes=len(ser_direct_bytes),
+                name="serialize (direct)",
+                times=ser_direct_times,
+                size_bytes=len(ser_direct_bytes),
             )
-            print(f"    median: {format_duration(statistics.median(ser_direct_times))}, "
-                  f"size: {format_size(len(ser_direct_bytes))}")
+            print(
+                f"    median: {format_duration(statistics.median(ser_direct_times))}, "
+                f"size: {format_size(len(ser_direct_bytes))}"
+            )
 
             # 7. Deserialize (direct) — directly into GPUBiasingMultiModel
             print(f"  Benchmarking deserialize (direct into multi-model)...")
             deser_direct_times = benchmark_deserialize_direct(
-                ser_direct_bytes, device, vocab_size,
+                ser_direct_bytes,
+                device,
+                vocab_size,
                 alpha=args.alpha,
-                iterations=args.iterations, warmup=args.warmup,
+                iterations=args.iterations,
+                warmup=args.warmup,
             )
             result.deser_direct = StageResult(name="deserialize (direct)", times=deser_direct_times)
             print(f"    median: {format_duration(statistics.median(deser_direct_times))}")
@@ -698,7 +851,11 @@ def main():
             deser_model.load_state_dict(sd)
             deser_model._resolve_final()
             register_times = benchmark_register(
-                deser_model, device, vocab_size, args.iterations, args.warmup,
+                deser_model,
+                device,
+                vocab_size,
+                args.iterations,
+                args.warmup,
             )
             result.register = StageResult(name="register to multi-model", times=register_times)
             print(f"    median: {format_duration(statistics.median(register_times))}")
@@ -719,7 +876,11 @@ def main():
             # 11. Correctness verification (direct)
             print(f"  Verifying correctness (direct)...")
             ok_direct, detail_direct = verify_correctness_direct(
-                built_model, ser_direct_bytes, device, vocab_size, alpha=args.alpha,
+                built_model,
+                ser_direct_bytes,
+                device,
+                vocab_size,
+                alpha=args.alpha,
             )
             result.correctness_direct = f"{'PASS' if ok_direct else 'FAIL'}: {detail_direct}"
             print(f"    {result.correctness_direct}")

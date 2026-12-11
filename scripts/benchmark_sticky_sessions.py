@@ -61,25 +61,110 @@ from nemo.collections.asr.parts.submodules.tdt_beam_decoding import BeamBatchedT
 
 
 MEDICAL_WORDS = [
-    "myocardial", "pulmonary", "hepatic", "renal", "cerebral", "abdominal",
-    "thoracic", "cervical", "lumbar", "sacral", "pericardial", "pleural",
-    "peritoneal", "meningeal", "mucosal", "epithelial", "endothelial",
-    "endocardial", "myocardium", "pericardium", "pleura", "peritoneum",
-    "infarction", "edema", "ischemia", "hemorrhage", "thrombosis", "embolism",
-    "necrosis", "fibrosis", "atrophy", "hypertrophy", "inflammation",
-    "infection", "obstruction", "perforation", "rupture", "tear", "lesion",
-    "mass", "acute", "chronic", "bilateral", "severe", "mild", "recurrent",
-    "progressive", "localized", "diffuse", "systemic", "anterior", "posterior",
-    "superior", "inferior", "medial", "lateral", "proximal", "distal",
-    "resection", "transplantation", "bypass", "catheterization", "endoscopy",
-    "angioplasty", "ablation", "biopsy", "aspiration", "incision", "drainage",
-    "intubation", "ventilation", "perfusion", "ligation", "anastomosis",
-    "heparin", "warfarin", "metformin", "lisinopril", "atorvastatin",
-    "amoxicillin", "furosemide", "albuterol", "ibuprofen", "morphine",
-    "dopamine", "epinephrine", "norepinephrine", "nitroglycerin", "fentanyl",
-    "pneumonia", "sepsis", "meningitis", "appendicitis", "peritonitis",
-    "colitis", "pancreatitis", "hepatitis", "nephritis", "dermatitis",
-    "bronchitis", "endocarditis", "osteomyelitis", "arthritis", "encephalitis",
+    "myocardial",
+    "pulmonary",
+    "hepatic",
+    "renal",
+    "cerebral",
+    "abdominal",
+    "thoracic",
+    "cervical",
+    "lumbar",
+    "sacral",
+    "pericardial",
+    "pleural",
+    "peritoneal",
+    "meningeal",
+    "mucosal",
+    "epithelial",
+    "endothelial",
+    "endocardial",
+    "myocardium",
+    "pericardium",
+    "pleura",
+    "peritoneum",
+    "infarction",
+    "edema",
+    "ischemia",
+    "hemorrhage",
+    "thrombosis",
+    "embolism",
+    "necrosis",
+    "fibrosis",
+    "atrophy",
+    "hypertrophy",
+    "inflammation",
+    "infection",
+    "obstruction",
+    "perforation",
+    "rupture",
+    "tear",
+    "lesion",
+    "mass",
+    "acute",
+    "chronic",
+    "bilateral",
+    "severe",
+    "mild",
+    "recurrent",
+    "progressive",
+    "localized",
+    "diffuse",
+    "systemic",
+    "anterior",
+    "posterior",
+    "superior",
+    "inferior",
+    "medial",
+    "lateral",
+    "proximal",
+    "distal",
+    "resection",
+    "transplantation",
+    "bypass",
+    "catheterization",
+    "endoscopy",
+    "angioplasty",
+    "ablation",
+    "biopsy",
+    "aspiration",
+    "incision",
+    "drainage",
+    "intubation",
+    "ventilation",
+    "perfusion",
+    "ligation",
+    "anastomosis",
+    "heparin",
+    "warfarin",
+    "metformin",
+    "lisinopril",
+    "atorvastatin",
+    "amoxicillin",
+    "furosemide",
+    "albuterol",
+    "ibuprofen",
+    "morphine",
+    "dopamine",
+    "epinephrine",
+    "norepinephrine",
+    "nitroglycerin",
+    "fentanyl",
+    "pneumonia",
+    "sepsis",
+    "meningitis",
+    "appendicitis",
+    "peritonitis",
+    "colitis",
+    "pancreatitis",
+    "hepatitis",
+    "nephritis",
+    "dermatitis",
+    "bronchitis",
+    "endocarditis",
+    "osteomyelitis",
+    "arthritis",
+    "encephalitis",
 ]
 
 
@@ -283,7 +368,9 @@ def verify_biasing(
 
     with torch.no_grad(), torch.inference_mode():
         hyp_yes = bias_decoder(encoder_output=encoded, encoded_lengths=encoded_len, multi_biasing_ids=bias_ids)[0]
-    text_yes = hyp_yes[0].text if hyp_yes[0].text is not None else tokenizer.ids_to_text(hyp_yes[0].y_sequence.tolist())
+    text_yes = (
+        hyp_yes[0].text if hyp_yes[0].text is not None else tokenizer.ids_to_text(hyp_yes[0].y_sequence.tolist())
+    )
 
     print(f"  Reference:  {reference}")
     print(f"  No bias:    {text_no}")
@@ -332,14 +419,16 @@ def benchmark_memory_capacity(
     rng = random.Random(123) if variable_trie_sizes else None
 
     results = []
-    results.append({
-        "sessions": 0,
-        "mm_mem_mb": mm_base_mem / (1024 * 1024),
-        "total_mem_gb": gpu_mem(device) / (1024**3),
-        "marginal_mb": 0.0,
-        "realloc": "base",
-        "trie_stats": "",
-    })
+    results.append(
+        {
+            "sessions": 0,
+            "mm_mem_mb": mm_base_mem / (1024 * 1024),
+            "total_mem_gb": gpu_mem(device) / (1024**3),
+            "marginal_mb": 0.0,
+            "realloc": "base",
+            "trie_stats": "",
+        }
+    )
 
     num_registered = 0
     prev_mm_mem = gpu_mem(device)
@@ -371,28 +460,32 @@ def benchmark_memory_capacity(
             if after - before > 1024 * 1024:
                 marginal_mb = (after - prev_mm_mem) / (1024 * 1024)
                 avg_terms = total_arcs // max(num_registered, 1)
-                results.append({
-                    "sessions": num_registered,
-                    "mm_mem_mb": (after - model_mem) / (1024 * 1024),
-                    "total_mem_gb": after / (1024**3),
-                    "marginal_mb": marginal_mb,
-                    "realloc": f"YES (+{format_bytes(after - before)})",
-                    "trie_stats": f"{trie.num_states:,} st, {trie.num_arcs:,} arcs",
-                })
+                results.append(
+                    {
+                        "sessions": num_registered,
+                        "mm_mem_mb": (after - model_mem) / (1024 * 1024),
+                        "total_mem_gb": after / (1024**3),
+                        "marginal_mb": marginal_mb,
+                        "realloc": f"YES (+{format_bytes(after - before)})",
+                        "trie_stats": f"{trie.num_states:,} st, {trie.num_arcs:,} arcs",
+                    }
+                )
                 prev_mm_mem = after
 
         if num_registered == step_sessions:
             cur = gpu_mem(device)
             marginal_mb = (cur - prev_mm_mem) / (1024 * 1024) if results else 0.0
             avg_terms = total_arcs // max(num_registered, 1) if num_registered > 0 else 0
-            results.append({
-                "sessions": num_registered,
-                "mm_mem_mb": (cur - model_mem) / (1024 * 1024),
-                "total_mem_gb": cur / (1024**3),
-                "marginal_mb": marginal_mb,
-                "realloc": "no" if marginal_mb < 1.0 else "",
-                "trie_stats": f"total: {total_arcs:,} arcs, {total_states:,} st",
-            })
+            results.append(
+                {
+                    "sessions": num_registered,
+                    "mm_mem_mb": (cur - model_mem) / (1024 * 1024),
+                    "total_mem_gb": cur / (1024**3),
+                    "marginal_mb": marginal_mb,
+                    "realloc": "no" if marginal_mb < 1.0 else "",
+                    "trie_stats": f"total: {total_arcs:,} arcs, {total_states:,} st",
+                }
+            )
             prev_mm_mem = cur
 
             print(
@@ -454,10 +547,12 @@ def benchmark_decode_performance(
 
         multi_biasing_ids = torch.arange(min(n_sessions, batch_size), dtype=torch.long, device=device)
         if n_sessions < batch_size:
-            multi_biasing_ids = torch.cat([
-                multi_biasing_ids,
-                torch.full([batch_size - n_sessions], fill_value=-1, dtype=torch.long, device=device),
-            ])
+            multi_biasing_ids = torch.cat(
+                [
+                    multi_biasing_ids,
+                    torch.full([batch_size - n_sessions], fill_value=-1, dtype=torch.long, device=device),
+                ]
+            )
 
         decoder = make_beam_decoder(model, biasing_multi_model, beam_size=beam_size)
 
@@ -485,20 +580,24 @@ def benchmark_decode_performance(
             torch.cuda.reset_peak_memory_stats(device)
 
             print(f"decode={decode_time * 1000:.0f}ms, RTFx={rtfx:.1f}x, peak_mem={peak_mem:.2f} GB")
-            results.append({
-                "sessions": n_sessions,
-                "decode_time_ms": decode_time * 1000,
-                "rtfx": rtfx,
-                "peak_mem_gb": peak_mem,
-            })
+            results.append(
+                {
+                    "sessions": n_sessions,
+                    "decode_time_ms": decode_time * 1000,
+                    "rtfx": rtfx,
+                    "peak_mem_gb": peak_mem,
+                }
+            )
         except torch.cuda.OutOfMemoryError:
             print("OOM")
-            results.append({
-                "sessions": n_sessions,
-                "decode_time_ms": None,
-                "rtfx": 0.0,
-                "peak_mem_gb": None,
-            })
+            results.append(
+                {
+                    "sessions": n_sessions,
+                    "decode_time_ms": None,
+                    "rtfx": 0.0,
+                    "peak_mem_gb": None,
+                }
+            )
             break
 
         del decoder
@@ -564,10 +663,12 @@ def benchmark_scaled_batch(
             if biasing_multi_model is not None:
                 multi_biasing_ids = torch.arange(min(n_sessions, num_tries), dtype=torch.long, device=device)
                 if n_sessions > num_tries:
-                    multi_biasing_ids = torch.cat([
-                        multi_biasing_ids,
-                        torch.full([n_sessions - num_tries], fill_value=-1, dtype=torch.long, device=device),
-                    ])
+                    multi_biasing_ids = torch.cat(
+                        [
+                            multi_biasing_ids,
+                            torch.full([n_sessions - num_tries], fill_value=-1, dtype=torch.long, device=device),
+                        ]
+                    )
                 decoder = make_beam_decoder(model, biasing_multi_model, beam_size=beam_size)
             else:
                 multi_biasing_ids = None
@@ -617,15 +718,17 @@ def benchmark_scaled_batch(
             status = "OK" if rtfx >= 1.0 else "BELOW REALTIME"
             print(f"pipeline={pipeline_time * 1000:.0f}ms, RTFx={rtfx:.1f}x, peak={peak_mem:.2f} GB [{status}]")
 
-            results.append({
-                "sessions": n_sessions,
-                "batch_size": n_sessions,
-                "pipeline_time_ms": pipeline_time * 1000,
-                "total_audio_s": total_audio_s,
-                "rtfx": rtfx,
-                "peak_mem_gb": peak_mem,
-                "realtime": rtfx >= 1.0,
-            })
+            results.append(
+                {
+                    "sessions": n_sessions,
+                    "batch_size": n_sessions,
+                    "pipeline_time_ms": pipeline_time * 1000,
+                    "total_audio_s": total_audio_s,
+                    "rtfx": rtfx,
+                    "peak_mem_gb": peak_mem,
+                    "realtime": rtfx >= 1.0,
+                }
+            )
 
             if rtfx < 1.0:
                 print(f"  *** Realtime limit reached at {n_sessions} sessions (RTFx={rtfx:.1f}x)")
@@ -637,15 +740,17 @@ def benchmark_scaled_batch(
 
         except torch.cuda.OutOfMemoryError:
             print("OOM")
-            results.append({
-                "sessions": n_sessions,
-                "batch_size": n_sessions,
-                "pipeline_time_ms": None,
-                "total_audio_s": total_audio_s,
-                "rtfx": 0.0,
-                "peak_mem_gb": None,
-                "realtime": False,
-            })
+            results.append(
+                {
+                    "sessions": n_sessions,
+                    "batch_size": n_sessions,
+                    "pipeline_time_ms": None,
+                    "total_audio_s": total_audio_s,
+                    "rtfx": 0.0,
+                    "peak_mem_gb": None,
+                    "realtime": False,
+                }
+            )
             break
 
     print()
@@ -704,14 +809,18 @@ def print_summary(
     if scaled_results:
         print()
         print("Scaled Batch (batch_size = n_sessions, full pipeline encode+decode):")
-        print(f"  {'Sessions':>8}  {'Batch':>6}  {'Pipeline Time':>14}  {'Total Audio':>12}  {'RTFx':>8}  {'Peak Mem':>10}  {'Status'}")
+        print(
+            f"  {'Sessions':>8}  {'Batch':>6}  {'Pipeline Time':>14}  {'Total Audio':>12}  {'RTFx':>8}  {'Peak Mem':>10}  {'Status'}"
+        )
         print(f"  {'-'*8}  {'-'*6}  {'-'*14}  {'-'*12}  {'-'*8}  {'-'*10}  {'-'*20}")
         for r in scaled_results:
             dt = f"{r['pipeline_time_ms']:.0f}ms" if r["pipeline_time_ms"] else "OOM"
             ta = f"{r['total_audio_s']:.1f}s"
             pm = f"{r['peak_mem_gb']:.2f}GB" if r["peak_mem_gb"] else "--"
             status = "REALTIME" if r["realtime"] else "BELOW REALTIME"
-            print(f"  {r['sessions']:>8}  {r['batch_size']:>6}  {dt:>14}  {ta:>12}  {r['rtfx']:>7.1f}x  {pm:>10}  {status}")
+            print(
+                f"  {r['sessions']:>8}  {r['batch_size']:>6}  {dt:>14}  {ta:>12}  {r['rtfx']:>7.1f}x  {pm:>10}  {status}"
+            )
 
         realtime_max = max((r["sessions"] for r in scaled_results if r["realtime"]), default=0)
         print(f"  Max realtime sessions: {realtime_max}")
@@ -828,7 +937,9 @@ def main():
     print(f"Session steps: {session_steps}")
     print(f"Decode test: {'disabled' if args.no_decode_test else 'enabled'}")
     if not args.no_decode_test:
-        audio_desc = f"LibriSpeech padded to {args.pad_to_duration}s" if args.pad_to_duration else "LibriSpeech test.clean"
+        audio_desc = (
+            f"LibriSpeech padded to {args.pad_to_duration}s" if args.pad_to_duration else "LibriSpeech test.clean"
+        )
         print(f"  Batch: {args.batch_size}, Beam: {args.beam_size}, Audio: {audio_desc}")
         print(f"  Decode session counts: {decode_counts}")
     if args.variable_trie_sizes:
@@ -860,7 +971,10 @@ def main():
         print()
 
         mem_results, biasing_multi_model = benchmark_memory_capacity(
-            model, tokenizer, vocab_size, device,
+            model,
+            tokenizer,
+            vocab_size,
+            device,
             term_count=args.term_count,
             max_sessions=args.max_sessions,
             step_sizes=session_steps,
@@ -875,7 +989,10 @@ def main():
                 actual_decode_counts = [0] + actual_decode_counts
 
             decode_results = benchmark_decode_performance(
-                model, tokenizer, vocab_size, device,
+                model,
+                tokenizer,
+                vocab_size,
+                device,
                 biasing_multi_model=biasing_multi_model,
                 num_tries=args.max_sessions,
                 term_count=args.term_count,
@@ -889,7 +1006,10 @@ def main():
     if args.scale_batch:
         scale_counts = [int(x.strip()) for x in args.scale_batch_counts.split(",")]
         scaled_results = benchmark_scaled_batch(
-            model, tokenizer, vocab_size, device,
+            model,
+            tokenizer,
+            vocab_size,
+            device,
             biasing_multi_model=biasing_multi_model,
             num_tries=args.max_sessions,
             term_count=args.term_count,
@@ -899,8 +1019,13 @@ def main():
         )
 
     print_summary(
-        mem_results, decode_results, scaled_results, args.model, device,
-        args.term_count, args.max_sessions,
+        mem_results,
+        decode_results,
+        scaled_results,
+        args.model,
+        device,
+        args.term_count,
+        args.max_sessions,
     )
 
 
