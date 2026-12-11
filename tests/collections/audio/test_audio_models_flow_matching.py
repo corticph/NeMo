@@ -1,4 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -24,7 +25,7 @@ import soundfile as sf
 import torch
 from omegaconf import DictConfig
 
-from nemo.collections.audio.models import FlowMatchingAudioToAudioModel
+from nemo.collections.audio.models.enhancement import FlowMatchingAudioToAudioModel
 
 
 def convert_to_dictconfig(d):
@@ -79,7 +80,7 @@ def flow_matching_base_config(request):
         'time_max': flow['time_max'],
     }
 
-    loss = {'_target_': 'nemo.collections.audio.losses.MSELoss', 'ndim': 4}
+    loss = {'_target_': 'nemo.collections.audio.losses.audio.MSELoss', 'ndim': 4}
 
     estimator = {
         '_target_': 'nemo.collections.audio.parts.submodules.transformerunet.SpectrogramTransformerUNet',
@@ -156,6 +157,7 @@ def test_flow_matching_model_init(flow_matching_base_config):
 
 @pytest.fixture(params=["nemo_manifest", "lhotse_cuts"])
 def mock_dataset_config(tmp_path, request):
+    # Tiny training fixtures do not benefit from worker-process startup.
     num_files = 8
     num_samples = 16000
 
@@ -181,7 +183,7 @@ def mock_dataset_config(tmp_path, request):
                 'cuts_path': str(tmp_path / "cuts.jsonl"),
                 'use_lhotse': True,
                 'batch_size': 2,
-                'num_workers': 1,
+                'num_workers': 0,
             }
     elif request.param == "nemo_manifest":
         with (tmp_path / "small_manifest.jsonl").open("w") as f:
@@ -199,7 +201,7 @@ def mock_dataset_config(tmp_path, request):
             'target_key': 'clean_filepath',
             'use_lhotse': False,
             'batch_size': 2,
-            'num_workers': 1,
+            'num_workers': 0,
         }
     else:
         raise NotImplementedError(f"Dataset type {request.param} not implemented")
