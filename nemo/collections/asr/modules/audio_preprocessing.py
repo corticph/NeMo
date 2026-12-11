@@ -1,4 +1,5 @@
-# Copyright (c) 2020, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2020, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -15,15 +16,16 @@
 import math
 import random
 from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Optional
 
 import torch
-from packaging import version
 
-from nemo.collections.asr.parts.numba.spec_augment import SpecAugmentNumba, spec_augment_launch_heuristics
-from nemo.collections.asr.parts.preprocessing.features import FilterbankFeatures, FilterbankFeaturesTA
+from nemo.collections.asr.parts.packed_sequence import PackedEncoderActivations
+from nemo.collections.asr.parts.preprocessing.features import FilterbankFeatures
 from nemo.collections.asr.parts.submodules.spectr_augment import SpecAugment, SpecCutout
+from nemo.collections.audio.parts.utils.transforms import MFCC
 from nemo.core.classes import Exportable, NeuralModule, typecheck
 from nemo.core.neural_types import (
     AudioSignal,
@@ -33,21 +35,11 @@ from nemo.core.neural_types import (
     NeuralType,
     SpectrogramType,
 )
-from nemo.core.utils import numba_utils
-from nemo.core.utils.numba_utils import __NUMBA_MINIMUM_VERSION__
+from nemo.core.utils.optional_libs import NUMBA_CUDA_AVAILABLE
 from nemo.utils import logging, logging_mode
 
-try:
-    import torchaudio
-    import torchaudio.functional
-    import torchaudio.transforms
-
-    TORCHAUDIO_VERSION = version.parse(torchaudio.__version__)
-    TORCHAUDIO_VERSION_MIN = version.parse('0.5')
-
-    HAVE_TORCHAUDIO = True
-except ModuleNotFoundError:
-    HAVE_TORCHAUDIO = False
+if NUMBA_CUDA_AVAILABLE:
+    from nemo.collections.asr.parts.numba.spec_augment import SpecAugmentNumba, spec_augment_launch_heuristics
 
 __all__ = [
     'AudioToMelSpectrogramPreprocessor',
@@ -102,10 +94,38 @@ class AudioPreprocessor(NeuralModule, ABC):
         processed_signal = processed_signal.to(self.dtype_sentinel_tensor.dtype)
         return processed_signal, processed_length
 
+    @torch.no_grad()
+    def forward_packed(self, input_signal, length, input_signal_cu_seqlens) -> PackedEncoderActivations:
+        """Preprocess concatenated waveforms into token-flat features.
+
+        The packed frontend uses one vectorized guarded STFT and returns exactly
+        the valid feature frames. The historical padded :meth:`forward` contract
+        and checkpoint state remain unchanged.
+
+        Args:
+            input_signal: Concatenated waveform samples with shape `(sum(length),)`.
+            length: Per-waveform sample counts with shape `(B,)`.
+            input_signal_cu_seqlens: Cumulative sample offsets with shape `(B + 1,)`.
+
+        Returns:
+            Packed time-major features and their sequence metadata.
+        """
+        if input_signal.dtype != torch.float32:
+            logging.warning(
+                f"AudioPreprocessor received an input signal of dtype {input_signal.dtype}, rather than "
+                "torch.float32. Packed preprocessing runs in float32 for numerical stability.",
+                mode=logging_mode.ONCE,
+            )
+        processed = self.get_features_packed(input_signal.to(torch.float32), length, input_signal_cu_seqlens)
+        return processed.with_data(processed.data.to(self.dtype_sentinel_tensor.dtype))
+
     @abstractmethod
     def get_features(self, input_signal, length):
         # Called by forward(). Subclasses should implement this.
         pass
+
+    def get_features_packed(self, input_signal, length, input_signal_cu_seqlens) -> PackedEncoderActivations:
+        raise NotImplementedError(f"{type(self).__name__} does not implement packed waveform preprocessing.")
 
 
 class AudioToMelSpectrogramPreprocessor(AudioPreprocessor, Exportable):
@@ -125,10 +145,19 @@ class AudioToMelSpectrogramPreprocessor(AudioPreprocessor, Exportable):
         window (str): Windowing function for fft. can be one of ['hann',
             'hamming', 'blackman', 'bartlett']
             Defaults to "hann"
-        normalize (str): Can be one of ['per_feature', 'all_features']; all
-            other options disable feature normalization. 'all_features'
-            normalizes the entire spectrogram to be mean 0 with std 1.
+        normalize: Can be one of ['per_feature', 'all_features'] or a normalization block;
+            None, 'NA' or 'None' disable feature normalization, and any other value raises.
+            'all_features' normalizes the entire spectrogram to be mean 0 with std 1.
             'pre_features' normalizes per channel / freq instead.
+            A normalization block is a module class, a `functools.partial`
+            or a config section with `_target_` and `_partial_: true`;
+            it is built with `num_features` and called as `block(features, lengths)` on [B, D, T] features,
+            and for the packed front end it also provides `forward_packed(frames)` on the valid frames [N, D].
+            `MaskedBatchNorm1d` is such a block: batch normalization per channel / freq
+            with the statistics of the batch's valid frames in training and with running statistics in evaluation.
+            The preprocessor computes its features without gradients,
+            so a block with trainable parameters is rejected at construction;
+            `MaskedBatchNorm1d` therefore needs `affine: false` here.
             Defaults to "per_feature"
         n_fft (int): Length of FT window. If None, it uses the smallest power
             of 2 that is larger than n_window_size.
@@ -171,9 +200,20 @@ class AudioToMelSpectrogramPreprocessor(AudioPreprocessor, Exportable):
             Defaults to 0.0
         nb_max_freq (int) : Frequency above which all frequencies will be masked for narrowband augmentation.
             Defaults to 4000
-        use_torchaudio: Whether to use the `torchaudio` implementation.
         mel_norm: Normalization used for mel filterbank weights.
             Defaults to 'slaney' (area normalization)
+        mel_scale: Mel scale of the filterbank, 'slaney' or 'htk' as in librosa.
+            Defaults to 'slaney'
+        periodic_window: If True, uses the periodic form of the window function,
+            as the TensorFlow, SciPy and librosa STFT defaults do, instead of the symmetric form.
+            Defaults to False
+        snip_edges: If True, frames lie entirely inside the signal:
+            no padding, the first frame starts at the first sample,
+            and num_frames = (audio_length - n_window_size) // n_window_stride + 1, all of them valid.
+            Cannot be combined with exact_pad.
+            Defaults to False
+        log_base: Base of the logarithm applied to the features; None for the natural logarithm.
+            Defaults to None
         stft_exact_pad: Deprecated argument, kept for compatibility with older checkpoints.
         stft_conv: Deprecated argument, kept for compatibility with older checkpoints.
     """
@@ -237,8 +277,12 @@ class AudioToMelSpectrogramPreprocessor(AudioPreprocessor, Exportable):
         rng=None,
         nb_augmentation_prob=0.0,
         nb_max_freq=4000,
-        use_torchaudio: bool = False,
         mel_norm="slaney",
+        mel_scale: str = "slaney",
+        periodic_window: bool = False,
+        snip_edges: bool = False,
+        log_base: Optional[float] = None,
+        use_torchaudio: bool = False,  # Deprecated arguments; kept for config compatibility
         stft_exact_pad=False,  # Deprecated arguments; kept for config compatibility
         stft_conv=False,  # Deprecated arguments; kept for config compatibility
     ):
@@ -256,11 +300,7 @@ class AudioToMelSpectrogramPreprocessor(AudioPreprocessor, Exportable):
         super().__init__(n_window_size, n_window_stride)
 
         # Given the long and similar argument list, point to the class and instantiate it by reference
-        if not use_torchaudio:
-            featurizer_class = FilterbankFeatures
-        else:
-            featurizer_class = FilterbankFeaturesTA
-        self.featurizer = featurizer_class(
+        self.featurizer = FilterbankFeatures(
             sample_rate=self._sample_rate,
             n_window_size=n_window_size,
             n_window_stride=n_window_stride,
@@ -284,6 +324,10 @@ class AudioToMelSpectrogramPreprocessor(AudioPreprocessor, Exportable):
             nb_augmentation_prob=nb_augmentation_prob,
             nb_max_freq=nb_max_freq,
             mel_norm=mel_norm,
+            mel_scale=mel_scale,
+            periodic_window=periodic_window,
+            snip_edges=snip_edges,
+            log_base=log_base,
             stft_exact_pad=stft_exact_pad,  # Deprecated arguments; kept for config compatibility
             stft_conv=stft_conv,  # Deprecated arguments; kept for config compatibility
         )
@@ -299,6 +343,9 @@ class AudioToMelSpectrogramPreprocessor(AudioPreprocessor, Exportable):
     def get_features(self, input_signal, length):
         return self.featurizer(input_signal, length)
 
+    def get_features_packed(self, input_signal, length, input_signal_cu_seqlens) -> PackedEncoderActivations:
+        return self.featurizer.forward_packed(input_signal, length, input_signal_cu_seqlens)
+
     @property
     def filter_banks(self):
         return self.featurizer.filter_banks
@@ -306,7 +353,6 @@ class AudioToMelSpectrogramPreprocessor(AudioPreprocessor, Exportable):
 
 class AudioToMFCCPreprocessor(AudioPreprocessor):
     """Preprocessor that converts wavs to MFCCs.
-    Uses torchaudio.transforms.MFCC.
 
     Args:
         sample_rate: The sample rate of the audio.
@@ -382,14 +428,6 @@ class AudioToMFCCPreprocessor(AudioPreprocessor):
         log=True,
     ):
         self._sample_rate = sample_rate
-        if not HAVE_TORCHAUDIO:
-            logging.error('Could not import torchaudio. Some features might not work.')
-
-            raise ModuleNotFoundError(
-                "torchaudio is not installed but is necessary for "
-                "AudioToMFCCPreprocessor. We recommend you try "
-                "building it from source for the PyTorch version you have."
-            )
         if window_size and n_window_size:
             raise ValueError(f"{self} received both window_size and " f"n_window_size. Only one should be specified.")
         if window_stride and n_window_stride:
@@ -425,7 +463,7 @@ class AudioToMFCCPreprocessor(AudioPreprocessor):
         mel_kwargs['window_fn'] = window_fn
 
         # Use torchaudio's implementation of MFCCs as featurizer
-        self.featurizer = torchaudio.transforms.MFCC(
+        self.featurizer = MFCC(
             sample_rate=self._sample_rate,
             n_mfcc=n_mfcc,
             dct_type=dct_type,
@@ -471,6 +509,20 @@ class SpectrogramAugmentation(NeuralModule):
             Defaults to 25.
         use_numba_spec_augment: use numba code for Spectrogram augmentation
         use_vectorized_spec_augment: use vectorized code for Spectrogram augmentation
+        time_masks_per_frames (int): selects the length-following policy,
+            in which ``time_masks`` counts masks per this many frames and the number of masks is drawn per sequence;
+            see "Length-following SpecAugment" in the ASR configuration docs.
+            Defaults to None, the fixed mask counts.
+        min_freq_masks (int): smallest number of frequency masks per sequence, with the length-following policy.
+            Defaults to 0.
+        min_time_masks (int): smallest number of time masks per sequence, with the length-following policy.
+            Defaults to 0.
+        mask_schedule (list): stages of the length-following policy,
+            each a mapping with a ``step`` and the counts that change from that training step on
+            (``freq_masks``, ``time_masks``, ``min_freq_masks``, ``min_time_masks``);
+            before the first stage the arguments above apply.
+            Needs the training step, see ``set_num_updates``.
+            Defaults to None, no schedule.
 
     """
 
@@ -500,8 +552,18 @@ class SpectrogramAugmentation(NeuralModule):
         mask_value=0.0,
         use_vectorized_spec_augment: bool = True,
         use_numba_spec_augment: bool = False,
+        *,
+        time_masks_per_frames: int | None = None,
+        min_freq_masks: int = 0,
+        min_time_masks: int = 0,
+        mask_schedule: Sequence[Mapping[str, int]] | None = None,
     ):
         super().__init__()
+
+        if time_masks_per_frames is not None and use_numba_spec_augment:
+            raise ValueError(
+                "time_masks_per_frames is not implemented by the Numba kernel: unset use_numba_spec_augment"
+            )
 
         if rect_masks > 0:
             self.spec_cutout = SpecCutout(
@@ -513,7 +575,8 @@ class SpectrogramAugmentation(NeuralModule):
             # self.spec_cutout.to(self._device)
         else:
             self.spec_cutout = lambda input_spec: input_spec
-        if freq_masks + time_masks > 0:
+        length_following_options = (time_masks_per_frames is not None, min_freq_masks, min_time_masks, mask_schedule)
+        if freq_masks + time_masks > 0 or any(length_following_options):
             self.spec_augment = SpecAugment(
                 freq_masks=freq_masks,
                 time_masks=time_masks,
@@ -522,12 +585,18 @@ class SpectrogramAugmentation(NeuralModule):
                 rng=rng,
                 mask_value=mask_value,
                 use_vectorized_code=use_vectorized_spec_augment,
+                time_masks_per_frames=time_masks_per_frames,
+                min_freq_masks=min_freq_masks,
+                min_time_masks=min_time_masks,
+                mask_schedule=mask_schedule,
             )
         else:
             self.spec_augment = lambda input_spec, length: input_spec
 
+        # Retain the requested backend even on hosts without Numba CUDA support.
+        self.use_numba_spec_augment = use_numba_spec_augment
         # Check if numba is supported, and use a Numba kernel if it is
-        if use_numba_spec_augment and numba_utils.numba_cuda_is_supported(__NUMBA_MINIMUM_VERSION__):
+        if use_numba_spec_augment and NUMBA_CUDA_AVAILABLE:
             logging.info('Numba CUDA SpecAugment kernel is being used')
             self.spec_augment_numba = SpecAugmentNumba(
                 freq_masks=freq_masks,
@@ -540,6 +609,44 @@ class SpectrogramAugmentation(NeuralModule):
         else:
             self.spec_augment_numba = None
 
+    def configure_short_recording_time_mask_cap(
+        self,
+        *,
+        frame_duration_seconds: float,
+        max_duration_seconds: float = 1.0,
+        max_mask_fraction: float = 0.1,
+    ) -> None:
+        """Limit aggregate time masking on sub-threshold recordings.
+
+        The cap uses PyTorch SpecAugment, overriding a requested Numba backend.
+        The vectorized PyTorch implementation does not require Numba.
+        """
+        if isinstance(self.spec_augment, SpecAugment):
+            self.spec_augment.configure_short_recording_time_mask_cap(
+                frame_duration_seconds=frame_duration_seconds,
+                max_duration_seconds=max_duration_seconds,
+                max_mask_fraction=max_mask_fraction,
+            )
+            if self.use_numba_spec_augment:
+                logging.warning(
+                    "The short-recording time-mask cap uses PyTorch SpecAugment; "
+                    "overriding use_numba_spec_augment=True because the Numba backend "
+                    "does not support per-recording time-mask limits. "
+                    "This can change augmentation RNG, outputs and throughput, including for long recordings."
+                )
+            self.spec_augment_numba = None
+
+    def set_num_updates(self, num_updates: int | torch.Tensor) -> None:
+        """Set the training step that ``mask_schedule`` selects its stage by.
+
+        Call it before every training step; a training forward with a ``mask_schedule`` raises if it never was.
+
+        Args:
+            num_updates: number of optimizer steps done so far, an integer or a scalar integer tensor.
+        """
+        if isinstance(self.spec_augment, SpecAugment):
+            self.spec_augment.set_num_updates(num_updates)
+
     @typecheck()
     def forward(self, input_spec, length):
         augmented_spec = self.spec_cutout(input_spec=input_spec)
@@ -551,6 +658,15 @@ class SpectrogramAugmentation(NeuralModule):
         else:
             augmented_spec = self.spec_augment(input_spec=augmented_spec, length=length)
         return augmented_spec
+
+    @torch.no_grad()
+    def forward_packed(self, input_spec: PackedEncoderActivations) -> PackedEncoderActivations:
+        """Apply sequence-local augmentation without padding token-flat features."""
+        if isinstance(self.spec_cutout, SpecCutout):
+            input_spec = self.spec_cutout.forward_packed(input_spec)
+        if isinstance(self.spec_augment, SpecAugment):
+            input_spec = self.spec_augment.forward_packed(input_spec)
+        return input_spec
 
 
 class MaskedPatchAugmentation(NeuralModule):
@@ -728,7 +844,7 @@ class AudioToMelSpectrogramPreprocessorConfig:
     n_window_size: Optional[int] = None
     n_window_stride: Optional[int] = None
     window: str = "hann"
-    normalize: str = "per_feature"
+    normalize: Any = "per_feature"
     n_fft: Optional[int] = None
     preemph: float = 0.97
     features: int = 64
@@ -746,8 +862,12 @@ class AudioToMelSpectrogramPreprocessorConfig:
     rng: Optional[str] = None
     nb_augmentation_prob: float = 0.0
     nb_max_freq: int = 4000
-    use_torchaudio: bool = False
-    mel_norm: str = "slaney"
+    mel_norm: Optional[str] = "slaney"
+    mel_scale: str = "slaney"
+    periodic_window: bool = False
+    snip_edges: bool = False
+    log_base: Optional[float] = None
+    use_torchaudio: bool = False  # Deprecated argument, kept for compatibility with older checkpoints.
     stft_exact_pad: bool = False  # Deprecated argument, kept for compatibility with older checkpoints.
     stft_conv: bool = False  # Deprecated argument, kept for compatibility with older checkpoints.
 
@@ -785,6 +905,10 @@ class SpectrogramAugmentationConfig:
     rng: Optional[Any] = None  # random.Random() type
     use_numba_spec_augment: bool = False
     use_vectorized_spec_augment: bool = True
+    time_masks_per_frames: Optional[int] = None
+    min_freq_masks: int = 0
+    min_time_masks: int = 0
+    mask_schedule: Optional[Any] = None  # list of stages, see SpectrogramAugmentation
 
 
 @dataclass

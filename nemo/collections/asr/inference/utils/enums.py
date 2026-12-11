@@ -1,4 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -36,6 +37,7 @@ class ASRDecodingType(StrEnumMixin, Enum):
 
     CTC = auto()
     RNNT = auto()
+    SALM = auto()
 
 
 class ASROutputGranularity(StrEnumMixin, Enum):
@@ -56,19 +58,23 @@ class PipelineType(StrEnumMixin, Enum):
     CACHE_AWARE = auto()
 
 
-class RequestType(StrEnumMixin, Enum):
+class PaddingMode(StrEnumMixin, Enum):
     """
-    Enumeration of the request types.
-    """
-
-    FRAME = auto()
-    FEATURE_BUFFER = auto()
-
-
-class FeatureBufferPaddingMode(StrEnumMixin, Enum):
-    """
-    Enumeration of the feature buffer padding modes.
+    Enumeration of the padding modes of the audio buffers.
     """
 
     LEFT = auto()
     RIGHT = auto()
+
+
+# Deprecated alias, kept so that existing imports keep working
+FeatureBufferPaddingMode = PaddingMode
+
+
+class MergingStrategy(StrEnumMixin, Enum):
+    """
+    Enumeration of the tokens merging strategies for the buffered inference.
+    """
+
+    LCS = auto()  # Longest Common Subsequence
+    LCSUBSTR = auto()  # Longest Common Substring
