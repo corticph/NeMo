@@ -931,6 +931,8 @@ class _ConcatenateSpeakersTransform:
 
     Concatenation is skipped if the resulting duration would exceed
     ``max_duration_seconds``.
+
+    The second cut is drawn from the same batch, excluding ``cut`` itself.
     """
 
     _NOISE_FLOOR_OFFSET_DB = -30.0  # dB below speech level
@@ -989,7 +991,10 @@ class _ConcatenateSpeakersTransform:
     def _maybe_concat(self, cut, batch: list) -> Cut:
         if self._rng.random() > self.prob:
             return cut
-        second = batch[self._rng.randint(0, len(batch) - 1)]
+        candidates = [c for c in batch if c.id != cut.id]
+        if not candidates:
+            return cut
+        second = candidates[self._rng.randint(0, len(candidates) - 1)]
         gap = self._rng.uniform(self.gap_min, self.gap_max)
         combined_duration = cut.duration + gap + second.duration
         if combined_duration > self.max_duration_seconds:
