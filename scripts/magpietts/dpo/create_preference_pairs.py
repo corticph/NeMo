@@ -1,4 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -208,7 +209,7 @@ def pareto_rank(items):
 
         current_rank += 1
 
-    # Now sort the ranked items by (rank asc, cer asc, ssim asc)
+    # Now sort the ranked items by (rank asc, cer asc, ssim desc)
     ranked_items.sort(key=lambda x: (x[0], x[1], -x[2]))
 
     return ranked_items

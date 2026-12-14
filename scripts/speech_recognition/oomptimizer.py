@@ -1,5 +1,6 @@
 #!/usr/bin/env python
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -17,7 +18,6 @@ import importlib
 import math
 import sys
 from numbers import Number
-from typing import Iterable, Literal
 
 import click
 import lightning.pytorch as pl
@@ -358,6 +358,20 @@ def oomptimizer(
     This may be required in very complex setups where there are additional GPU RAM loads that can't be anticipated
     through the combination of training_step and optimizer update.
     """
+    click.echo("Starting OOMptimizer...")
+    click.echo("Arguments:")
+    click.echo(f"  pretrained_name: {pretrained_name}")
+    click.echo(f"  module_name: {module_name}")
+    click.echo(f"  config_path: {config_path}")
+    click.echo(f"  optimizer_name: {optimizer_name}")
+    click.echo(f"  buckets: {buckets}")
+    click.echo(f"  threshold: {threshold}")
+    click.echo(f"  start_batch_size: {start_batch_size}")
+    click.echo(f"  ratio: {ratio}")
+    click.echo(f"  memory_fraction: {memory_fraction}")
+    click.echo(f"  device: {device}")
+    click.echo(f"  dtype: {dtype}")
+    click.echo(f"  ddp: {ddp}")
     if all(opt is None for opt in (pretrained_name, module_name, config_path)):
         click.secho(
             "You need to provide either PRETRAINED_NAME or the pair of MODULE_NAME and CONFIG_PATH.", fg="yellow"
@@ -375,7 +389,10 @@ def oomptimizer(
                 config_path is None and module_name is None
             ), "--pretrained-name cannot be used together with --module-name/--config-path"
             click.echo(f"Intializing ASR model from pretrained checkpoint {pretrained_name}.")
-            model = ASRModel.from_pretrained(pretrained_name, trainer=trainer).to(device)
+            if pretrained_name.endswith('.nemo'):
+                model = ASRModel.restore_from(pretrained_name, trainer=trainer).to(device)
+            else:
+                model = ASRModel.from_pretrained(pretrained_name, trainer=trainer).to(device)
         else:
             assert config_path is not None, "--module-name requires --config-path to be specified as well."
             assert module_name is not None, "--config-path requires --module-name to be specified as well."
@@ -465,7 +482,7 @@ def oomptimizer(
 
             def step():
                 click.echo(
-                    f"\t[BEGIN step] [CUDA RAM CURRENT: {torch.cuda.memory_allocated() / (1024 * 1024):.1f}MB] [CUDA RAM MAX: {torch.cuda.max_memory_allocated() / (1024*1024):.1f}MB]"
+                    f"\t[BEGIN step] [input={seq_len_in}] [output={seq_len_out}] [CUDA RAM CURRENT: {torch.cuda.memory_allocated() / (1024 * 1024):.1f}MB] [CUDA RAM MAX: {torch.cuda.max_memory_allocated() / (1024*1024):.1f}MB]"
                 )
                 batch = gen(seq_len_in, seq_len_out)
                 oom = False

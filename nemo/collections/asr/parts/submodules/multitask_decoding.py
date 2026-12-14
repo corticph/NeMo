@@ -1,4 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -33,6 +34,7 @@ from nemo.collections.asr.parts.utils.rnnt_utils import Hypothesis, NBestHypothe
 from nemo.collections.common.tokenizers.aggregate_tokenizer import AggregateTokenizer
 from nemo.collections.common.tokenizers.tokenizer_spec import TokenizerSpec
 from nemo.utils import logging
+from nemo.utils.serialization import register_checkpoint_schema_types
 
 
 class AbstractMultiTaskDecoding(ConfidenceMixin):
@@ -119,7 +121,7 @@ class AbstractMultiTaskDecoding(ConfidenceMixin):
                     If beam_size == 1, will perform cached greedy search. This might be slightly different
                     results compared to the greedy search above.
 
-                length_penalty: float, length penalty for beam search decoding. Must be >= 0.0.
+                len_pen: float, length penalty for beam search decoding. Must be >= 0.0.
 
                 max_generation_delta: int,in case of encoder-decoder generation (e.g. NMT),
                     forbids generated sequences to be longer than the length of source sequences plus max_generation_delta
@@ -188,9 +190,19 @@ class AbstractMultiTaskDecoding(ConfidenceMixin):
                 confidence_method_cfg=self.confidence_method_cfg,
                 temperature=self.cfg.greedy.temperature,
                 n_samples=self.cfg.greedy.n_samples,
+                return_xattn_scores=self.cfg.get('return_xattn_scores', False),
             )
 
         elif strategy == 'beam':
+            len_pen = self.cfg.beam.get('len_pen', 0.0)
+            if 'length_penalty' in self.cfg.beam:
+                # the lookup used this name before it read the config field `len_pen`; keep such configs working
+                # TODO(albertz): remove the `length_penalty` alias in the next release (NeMo 3.2)
+                logging.warning(
+                    "`beam.length_penalty` is deprecated and will be removed in the next release. "
+                    "Please use `beam.len_pen` instead."
+                )
+                len_pen = self.cfg.beam.length_penalty
 
             self.decoding = TransformerAEDBeamInfer(
                 transformer_decoder=self.transformer_decoder,
@@ -198,7 +210,7 @@ class AbstractMultiTaskDecoding(ConfidenceMixin):
                 tokenizer=self.tokenizer,
                 search_type=self.cfg.beam.get('search_type', 'default'),
                 beam_size=self.cfg.beam.beam_size,
-                length_penalty=self.cfg.beam.get('length_penalty', 0.0),
+                length_penalty=len_pen,
                 max_generation_delta=self.cfg.beam.get('max_generation_delta', -1),
                 return_best_hypothesis=self.cfg.beam.get('return_best_hypothesis', True),
                 preserve_alignments=self.preserve_alignments,
@@ -206,6 +218,7 @@ class AbstractMultiTaskDecoding(ConfidenceMixin):
                 ngram_lm_alpha=self.cfg.beam.get('ngram_lm_alpha', 0.0),
                 boosting_tree=self.cfg.beam.get('boosting_tree', None),
                 boosting_tree_alpha=self.cfg.beam.get('boosting_tree_alpha', 0.0),
+                return_xattn_scores=self.cfg.get('return_xattn_scores', False),
             )
 
         else:
@@ -486,7 +499,7 @@ class MultiTaskDecoding(AbstractMultiTaskDecoding):
                     If beam_size == 1, will perform cached greedy search. This might be slightly different
                     results compared to the greedy search above.
 
-                length_penalty: float, length penalty for beam search decoding. Must be >= 0.0.
+                len_pen: float, length penalty for beam search decoding. Must be >= 0.0.
 
                 max_generation_delta: int, maximum number of additional target tokens to generate
 
@@ -658,3 +671,9 @@ class MultiTaskDecodingConfig:
 
     # can be used to change temperature for decoding
     temperature: float = 1.0
+
+    # if set to true, return attention scores; ignore them to save memory otherwise
+    return_xattn_scores: bool = False
+
+
+register_checkpoint_schema_types(MultiTaskDecodingConfig)

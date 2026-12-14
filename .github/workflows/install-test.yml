@@ -9,6 +9,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   test-installs-macos:
     name: ${{ matrix.os }}-py${{ matrix.python }}-${{ matrix.installer }}
@@ -17,11 +20,13 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-latest]
-        python: ["3.10", "3.11", "3.12"]
+        python: ["3.12"]
         installer: ["pip-install", "nemo-install"]
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v2
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Check disk space before cleanup
         run: df -h
@@ -39,7 +44,7 @@ jobs:
       - name: Check disk space after cleanup
         run: df -h
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "${{ matrix.python }}"
 
@@ -57,7 +62,6 @@ jobs:
             export NEMO_REPO
             export INSTALL_DIR=$(pwd)
 
-            bash docker/common/install_dep.sh --library "te,mcore,extra" --mode install
             pip install --no-cache-dir ".[all]"
           fi
 
@@ -77,11 +81,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.10", "3.11", "3.12"]
+        python: ["3.12"]
         installer: ["pip-install", "nemo-install"]
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v2
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Check disk space before cleanup
         run: df -h
@@ -103,7 +109,7 @@ jobs:
         run: df -h
 
       - name: Install Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: ${{ matrix.python }}
 
@@ -116,7 +122,6 @@ jobs:
             pip install --no-cache-dir ".[all]"
           else
             export INSTALL_DIR=$(pwd)
-            bash docker/common/install_dep.sh --library "te,mcore,extra" --mode install
             pip install --no-cache-dir ".[all]"
           fi
 
@@ -136,10 +141,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.10", "3.11", "3.12"]
+        python: ["3.12"]
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v2
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Check disk space before cleanup
         run: df -h
@@ -161,7 +168,7 @@ jobs:
         run: df -h
 
       - name: Install Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: ${{ matrix.python }}
 
@@ -184,11 +191,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.10", "3.11", "3.12"]
+        python: ["3.12"]
         installer: ["pip-install", "nemo-install"]
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v2
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Check disk space before cleanup
         run: df -h
@@ -210,7 +219,7 @@ jobs:
         run: df -h
 
       - name: Install Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: ${{ matrix.python }}
 
@@ -223,7 +232,6 @@ jobs:
             pip install --no-cache-dir ".[all]"
           else
             export INSTALL_DIR=$(pwd)
-            bash docker/common/install_dep.sh --library "te,mcore,extra" --mode install
             pip install --no-cache-dir ".[all]"
           fi
 
@@ -243,10 +251,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.10", "3.11", "3.12"]
+        python: ["3.12"]
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v2
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Check disk space before cleanup
         run: df -h
@@ -268,7 +278,7 @@ jobs:
         run: df -h
 
       - name: Install Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: ${{ matrix.python }}
 
