@@ -13,8 +13,6 @@
 # limitations under the License.
 import os
 import random
-import re
-import unicodedata
 import warnings
 from dataclasses import dataclass
 from functools import partial
@@ -197,7 +195,6 @@ class LhotseDataLoadingConfig:
     concat_speakers_gap_min_seconds: float = -0.5
     concat_speakers_gap_max_seconds: float = 1.0
     concat_speakers_max_duration: float = 40.0  # skip concatenation if result would exceed this
-    concat_speakers_avoid_boundary_dups: bool = True  # avoid pairs that repeat a word at the junction
     #   g. Speech level augmentation: randomly scale each speech cut to a target RMS level
     #      (dBFS) sampled uniformly from [speech_level_min_dbfs, speech_level_max_dbfs].
     #      Applied BEFORE noise mixing so that noise SNR is computed relative to the
@@ -421,7 +418,6 @@ def get_lhotse_dataloader_from_multi_config(
             "concat_speakers_gap_min_seconds",
             "concat_speakers_gap_max_seconds",
             "concat_speakers_max_duration",
-            "concat_speakers_avoid_boundary_dups",
         ]
         defaults = OmegaConf.structured(LhotseDataLoadingConfig)
         top_level_config["seed"] = resolve_seed(top_level_config["seed"])
@@ -703,7 +699,6 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
                 gap_min_seconds=config.concat_speakers_gap_min_seconds,
                 gap_max_seconds=config.concat_speakers_gap_max_seconds,
                 max_duration_seconds=config.concat_speakers_max_duration,
-                avoid_boundary_dups=config.concat_speakers_avoid_boundary_dups,
                 seed=config.shard_seed,
             )
         )
@@ -938,15 +933,10 @@ class _ConcatenateSpeakersTransform:
     ``max_duration_seconds``.
 
     The second cut is drawn from the same batch, excluding ``cut`` itself.
-    With ``avoid_boundary_dups`` enabled (default), a candidate whose first
-    word equals the last word of ``cut`` is re-drawn up to ``_MAX_REDRAWS``
-    times; if every candidate collides, the concatenation is skipped.
     """
 
     _NOISE_FLOOR_OFFSET_DB = -30.0  # dB below speech level
     _NOISE_FLOOR_DEFAULT_DBFS = -50.0
-    _MAX_REDRAWS = 3
-    _WORD_RE = re.compile(r"\w+", re.UNICODE)
 
     def __init__(
         self,
@@ -954,14 +944,12 @@ class _ConcatenateSpeakersTransform:
         gap_min_seconds: float = -0.5,
         gap_max_seconds: float = 1.0,
         max_duration_seconds: float = 40.0,
-        avoid_boundary_dups: bool = True,
         seed: int | str = "trng",
     ) -> None:
         self.prob = prob
         self.gap_min = gap_min_seconds
         self.gap_max = gap_max_seconds
         self.max_duration_seconds = max_duration_seconds
-        self.avoid_boundary_dups = avoid_boundary_dups
         self._seed = seed
         self._rng: random.Random | None = None
         self._np_rng: np.random.RandomState | None = None
@@ -1004,25 +992,17 @@ class _ConcatenateSpeakersTransform:
         if self._rng.random() > self.prob:
             return cut
         candidates = [c for c in batch if c.id != cut.id]
-        attempts = 0
-        while True:
-            if not candidates:
-                return cut
-            second = candidates[self._rng.randint(0, len(candidates) - 1)]
-            gap = self._rng.uniform(self.gap_min, self.gap_max)
-            combined_duration = cut.duration + gap + second.duration
-            if combined_duration > self.max_duration_seconds:
-                return cut
-            offset = cut.duration + gap
-            # Ensure the second cut doesn't start before t=0
-            if offset < 0:
-                return cut
-            if not self.avoid_boundary_dups or not self._junction_dup(cut, second):
-                break
-            candidates = [c for c in candidates if c.id != second.id]
-            attempts += 1
-            if attempts > self._MAX_REDRAWS:
-                return cut
+        if not candidates:
+            return cut
+        second = candidates[self._rng.randint(0, len(candidates) - 1)]
+        gap = self._rng.uniform(self.gap_min, self.gap_max)
+        combined_duration = cut.duration + gap + second.duration
+        if combined_duration > self.max_duration_seconds:
+            return cut
+        offset = cut.duration + gap
+        # Ensure the second cut doesn't start before t=0
+        if offset < 0:
+            return cut
         if gap <= 0:
             # Overlap: mix second speaker starting before the first ends
             return cut.mix(second, offset_other_by=offset)
@@ -1035,22 +1015,6 @@ class _ConcatenateSpeakersTransform:
             )
             result = cut.mix(noise_cut, offset_other_by=cut.duration, allow_padding=True)
             return result.mix(second, offset_other_by=cut.duration + noise_cut.duration, allow_padding=True)
-
-    def _junction_dup(self, cut, second) -> bool:
-        """True when the last word of ``cut`` equals the first word of ``second``."""
-        second_words = self._cut_words(second)
-        if not second_words:
-            return False
-        cut_words = self._cut_words(cut)
-        return bool(cut_words) and cut_words[-1] == second_words[0]
-
-    def _cut_words(self, cut) -> list[str]:
-        """Casefolded words from all supervision texts (NFC-normalized)."""
-        words = []
-        for sup in cut.supervisions or []:
-            if sup.text:
-                words.extend(self._WORD_RE.findall(unicodedata.normalize("NFC", sup.text)))
-        return [w.casefold() for w in words]
 
     def _estimate_noise_floor(self, cut) -> float:
         """Best-effort noise floor from SpeechLevelAugment, else default."""
